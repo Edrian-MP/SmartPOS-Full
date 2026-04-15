@@ -1,5 +1,6 @@
-import os
 import json
+import os
+import threading
 from datetime import datetime
 from typing import Any, Dict
 from urllib import error, request
@@ -7,7 +8,7 @@ from urllib import error, request
 from fastapi import FastAPI, Header, HTTPException
 
 
-app = FastAPI(title="SmartPOS Cloud Sync Receiver", version="1.0.0")
+app = FastAPI(title="SmartPOS Cloud Sync Receiver", version="2.0.0")
 
 API_KEY = str(os.getenv("SMARTPOS_SERVER_API_KEY", "")).strip()
 DATA_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +20,8 @@ FAIL_ON_SUPABASE_ERROR = str(os.getenv("FAIL_ON_SUPABASE_ERROR", "1")).strip().l
     "1", "true", "yes", "on"
 }
 
+EVENT_LOCK = threading.Lock()
+
 
 def _authorize(auth_header: str) -> None:
     if not API_KEY:
@@ -26,6 +29,35 @@ def _authorize(auth_header: str) -> None:
     expected = f"Bearer {API_KEY}"
     if auth_header != expected:
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _safe_json_line_to_dict(raw_line):
+    try:
+        data = json.loads(raw_line)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _load_seen_event_ids() -> set[str]:
+    event_ids = set()
+    if not os.path.exists(DATA_FILE):
+        return event_ids
+
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as fp:
+            for line in fp:
+                parsed = _safe_json_line_to_dict(line)
+                event_id = str(parsed.get("sync_event_id") or "").strip()
+                if event_id:
+                    event_ids.add(event_id)
+    except OSError:
+        pass
+
+    return event_ids
+
+
+SEEN_EVENT_IDS = _load_seen_event_ids()
 
 
 def _append_jsonl(record: Dict[str, Any]) -> None:
@@ -42,10 +74,12 @@ def _write_supabase(record: Dict[str, Any]) -> tuple[bool, str]:
     if not _supabase_is_configured():
         return False, "Supabase not configured."
 
-    endpoint = f"{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}"
+    endpoint = f"{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}?on_conflict=sync_event_id"
     payload = {
         "received_at": record.get("received_at"),
         "queue_id": record.get("queue_id"),
+        "sync_event_id": record.get("sync_event_id"),
+        "transaction_id": record.get("transaction_id"),
         "entity_type": record.get("entity_type"),
         "sent_at": record.get("sent_at"),
         "payload": record.get("payload"),
@@ -55,7 +89,7 @@ def _write_supabase(record: Dict[str, Any]) -> tuple[bool, str]:
         "Content-Type": "application/json",
         "apikey": SUPABASE_SERVICE_ROLE_KEY,
         "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
-        "Prefer": "return=minimal",
+        "Prefer": "resolution=ignore-duplicates,return=minimal",
     }
 
     req = request.Request(endpoint, data=body, headers=headers, method="POST")
@@ -66,6 +100,8 @@ def _write_supabase(record: Dict[str, Any]) -> tuple[bool, str]:
                 return True, ""
             return False, f"Unexpected Supabase status {code}"
     except error.HTTPError as http_error:
+        if int(http_error.code) == 409:
+            return True, ""
         detail = ""
         try:
             detail = http_error.read().decode("utf-8", errors="replace")
@@ -86,6 +122,7 @@ def health() -> Dict[str, Any]:
         "timestamp": datetime.utcnow().isoformat() + "Z",
         "supabase_configured": _supabase_is_configured(),
         "supabase_table": SUPABASE_TABLE,
+        "seen_event_count": len(SEEN_EVENT_IDS),
     }
 
 
@@ -97,20 +134,40 @@ def receive_sync(
     _authorize(authorization or "")
 
     queue_id = body.get("queue_id")
-    entity_type = str(body.get("entity_type") or "")
+    entity_type = str(body.get("entity_type") or "").strip()
     payload = body.get("payload")
+    sync_event_id = str(body.get("sync_event_id") or "").strip()
+    transaction_id = str(body.get("transaction_id") or "").strip()
 
     if queue_id is None or not entity_type or payload is None:
         raise HTTPException(status_code=400, detail="Invalid payload structure")
 
+    if not sync_event_id:
+        payload_dict = payload if isinstance(payload, dict) else {}
+        sync_event_id = str(payload_dict.get("sync_event_id") or "").strip()
+    if not sync_event_id:
+        sync_event_id = f"legacy-{entity_type}-{queue_id}"
+
+    if not transaction_id and isinstance(payload, dict):
+        transaction_id = str(payload.get("transaction_id") or "").strip()
+
     record = {
         "received_at": datetime.utcnow().isoformat() + "Z",
         "queue_id": queue_id,
+        "sync_event_id": sync_event_id,
+        "transaction_id": transaction_id,
         "entity_type": entity_type,
         "payload": payload,
         "sent_at": body.get("sent_at"),
     }
-    _append_jsonl(record)
+
+    duplicate_local = False
+    with EVENT_LOCK:
+        if sync_event_id in SEEN_EVENT_IDS:
+            duplicate_local = True
+        else:
+            _append_jsonl(record)
+            SEEN_EVENT_IDS.add(sync_event_id)
 
     supabase_ok = False
     supabase_error = ""
@@ -121,8 +178,11 @@ def receive_sync(
 
     return {
         "ok": True,
-        "stored": 1,
+        "stored": 0 if duplicate_local else 1,
+        "duplicate": duplicate_local,
         "queue_id": queue_id,
+        "sync_event_id": sync_event_id,
+        "transaction_id": transaction_id,
         "supabase_configured": _supabase_is_configured(),
         "supabase_ok": supabase_ok,
         "supabase_error": supabase_error,

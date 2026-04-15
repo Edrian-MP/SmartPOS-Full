@@ -1,7 +1,10 @@
 import os
 import datetime
 import threading
+import logging
 import config
+
+logger = logging.getLogger(__name__)
 
 class InvoicePrinter:
     def __init__(self):
@@ -65,11 +68,13 @@ class InvoicePrinter:
             fd = os.open(usb_port, os.O_WRONLY | os.O_SYNC)
             try:
                 os.write(fd, full_payload)
-                print(f"[Printer] Successfully wrote {len(full_payload)} bytes to {usb_port}")
+                logger.info("Printer write success bytes=%s port=%s", len(full_payload), usb_port)
             finally:
                 os.close(fd)
+            return True
         except Exception as e:
-            print(f"[Printer] Hardware Error: {e}")
+            logger.warning("Printer hardware error: %s", e)
+            return False
 
     def print_receipt(
         self,
@@ -78,7 +83,8 @@ class InvoicePrinter:
         tendered=None,
         payment_method="Cash",
         transaction_id="",
-        seller_name=""
+        seller_name="",
+        async_mode=True,
     ):
         text_content = self.generate_receipt_text(
             cart,
@@ -88,6 +94,13 @@ class InvoicePrinter:
             transaction_id,
             seller_name
         )
-        t = threading.Thread(target=self._run_print_cmd, args=(text_content,), daemon=True)
-        t.start()
+
+        if async_mode:
+            t = threading.Thread(target=self._run_print_cmd, args=(text_content,), daemon=True)
+            t.start()
+            return True
+
+        ok = self._run_print_cmd(text_content)
+        if not ok:
+            raise RuntimeError("Printer write failed")
         return True

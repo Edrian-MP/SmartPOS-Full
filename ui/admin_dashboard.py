@@ -30,6 +30,8 @@ class AdminDashboard:
         self.admin_pin_keyboard = None
         self._settings_active_canvas = None
         self._settings_scroll_bound = False
+        self.inventory_rows = {}
+        self.inventory_order = []
         self._seller_popup_hint_text = (
             "Tap Seller Name or Seller PIN, or use Add Seller/Update Seller, to open the seller editor popup above the keyboard."
         )
@@ -51,14 +53,29 @@ class AdminDashboard:
         self.root.configure(bg="#f4f6f9")
         self.setup_ui()
 
+    def _get_shared_keyboard(self):
+        if not hasattr(self, "shared_vk") or not self.shared_vk.winfo_exists():
+            self.shared_vk = VirtualKeyboard(self.root)
+        return self.shared_vk
+
     def attach_training_keyboard(self, parent, entry_widget):
         def on_click(event):
-            if not hasattr(self, 'shared_vk') or not self.shared_vk.winfo_exists():
-                self.shared_vk = VirtualKeyboard(self.root)
-            self.shared_vk.deiconify() 
-            self.shared_vk.set_target(entry_widget)
+            keyboard = self._get_shared_keyboard()
+            keyboard.deiconify()
+            keyboard.set_target(entry_widget)
             entry_widget.focus_set()
         entry_widget.bind("<Button-1>", on_click)
+
+    def _hide_shared_keyboard_if_target(self, entry_widgets):
+        if not hasattr(self, "shared_vk") or not self.shared_vk.winfo_exists():
+            return
+        try:
+            active = getattr(self.shared_vk, "active_entry", None)
+            if active in entry_widgets:
+                self.shared_vk.set_target(None)
+                self.shared_vk.withdraw()
+        except Exception:
+            pass
 
     def _ensure_settings_scroll_binding(self):
         if self._settings_scroll_bound:
@@ -200,6 +217,120 @@ class AdminDashboard:
         err_win.update_idletasks()
         err_win.grab_set()
 
+    def _inventory_action(self, product_name):
+        return lambda n=product_name: self._open_inventory_item_dialog(n)
+
+    def _open_inventory_item_dialog(self, product_name):
+        row = self.inventory_rows.get(str(product_name))
+        if row:
+            self.on_product_click(product_name, row["price"], row["stock"])
+            return
+
+        for name, price, stock in self.db.get_all_products():
+            if str(name) == str(product_name):
+                self.on_product_click(name, price, stock)
+                return
+
+    def _create_inventory_row_widgets(self, name, price, stock):
+        params = {
+            "bg": "#ecf0f1",
+            "fg": "#2c3e50",
+            "relief": "flat",
+            "height": 3,
+            "command": self._inventory_action(name),
+        }
+
+        btn_name = tk.Button(self.scroll_frame, text=str(name), font=("Segoe UI", 11, "bold"), **params)
+        btn_price = tk.Button(self.scroll_frame, text=f"₱ {float(price):.2f}", font=("Segoe UI", 11), **params)
+        btn_stock = tk.Button(self.scroll_frame, text=f"{float(stock):.2f} kg", font=("Segoe UI", 11), **params)
+
+        self.inventory_rows[str(name)] = {
+            "price": float(price),
+            "stock": float(stock),
+            "buttons": (btn_name, btn_price, btn_stock),
+        }
+
+    def _upsert_inventory_row(self, name, price, stock):
+        product_name = str(name)
+        safe_price = float(price)
+        safe_stock = float(stock)
+
+        row = self.inventory_rows.get(product_name)
+        if row is None:
+            self._create_inventory_row_widgets(product_name, safe_price, safe_stock)
+            return
+
+        row["price"] = safe_price
+        row["stock"] = safe_stock
+        btn_name, btn_price, btn_stock = row["buttons"]
+        action_cmd = self._inventory_action(product_name)
+        btn_name.config(text=product_name, command=action_cmd)
+        btn_price.config(text=f"₱ {safe_price:.2f}", command=action_cmd)
+        btn_stock.config(text=f"{safe_stock:.2f} kg", command=action_cmd)
+
+    def _remove_inventory_row(self, name):
+        product_name = str(name)
+        row = self.inventory_rows.pop(product_name, None)
+        if row:
+            for button in row["buttons"]:
+                try:
+                    button.destroy()
+                except Exception:
+                    pass
+        self.inventory_order = [item for item in self.inventory_order if item != product_name]
+        self._reindex_inventory_rows()
+
+    def _reindex_inventory_rows(self):
+        for row_index, product_name in enumerate(self.inventory_order):
+            row = self.inventory_rows.get(product_name)
+            if not row:
+                continue
+            btn_name, btn_price, btn_stock = row["buttons"]
+            btn_name.grid(row=row_index, column=0, sticky="nsew", padx=5, pady=5)
+            btn_price.grid(row=row_index, column=1, sticky="nsew", padx=5, pady=5)
+            btn_stock.grid(row=row_index, column=2, sticky="nsew", padx=5, pady=5)
+
+    def _sync_inventory_rows(self, products):
+        normalized = []
+        for product in products:
+            if not isinstance(product, (list, tuple)) or len(product) < 3:
+                continue
+            name = str(product[0])
+            try:
+                price = float(product[1])
+                stock = float(product[2])
+            except (TypeError, ValueError):
+                continue
+            normalized.append((name, price, stock))
+
+        expected_names = [name for name, _price, _stock in normalized]
+
+        for existing_name in list(self.inventory_rows.keys()):
+            if existing_name not in expected_names:
+                self._remove_inventory_row(existing_name)
+
+        for name, price, stock in normalized:
+            self._upsert_inventory_row(name, price, stock)
+
+        self.inventory_order = expected_names
+        self._reindex_inventory_rows()
+
+    def _get_next_inventory_item(self, current_name):
+        product_name = str(current_name)
+        if product_name not in self.inventory_order:
+            return None
+
+        current_index = self.inventory_order.index(product_name)
+        next_index = current_index + 1
+        if next_index >= len(self.inventory_order):
+            return None
+
+        next_name = self.inventory_order[next_index]
+        row = self.inventory_rows.get(next_name)
+        if row:
+            return next_name, float(row["price"]), float(row["stock"])
+        return None
+
     def build_inventory_tab(self):
         panel = ttk.Frame(self.tab_inv, style="Main.TFrame")
         panel.pack(fill=tk.BOTH, expand=True)
@@ -231,18 +362,9 @@ class AdminDashboard:
         self.refresh_inventory()
 
     def refresh_inventory(self):
-        for widget in self.scroll_frame.winfo_children(): widget.destroy()
         self.scroll_frame.columnconfigure((0, 1, 2), weight=1, uniform="prod_grid")
-        
         products = self.db.get_all_products()
-        for i, prod in enumerate(products):
-            name, price, stock = prod
-            action_cmd = lambda n=name, p=price, s=stock: self.on_product_click(n, p, s)
-            params = {"bg": "#ecf0f1", "fg": "#2c3e50", "relief": "flat", "height": 3, "command": action_cmd}
-            
-            tk.Button(self.scroll_frame, text=name, font=("Segoe UI", 11, "bold"), **params).grid(row=i, column=0, sticky="nsew", padx=5, pady=5)
-            tk.Button(self.scroll_frame, text=f"₱ {price:.2f}", font=("Segoe UI", 11), **params).grid(row=i, column=1, sticky="nsew", padx=5, pady=5)
-            tk.Button(self.scroll_frame, text=f"{stock:.2f} kg", font=("Segoe UI", 11), **params).grid(row=i, column=2, sticky="nsew", padx=5, pady=5)
+        self._sync_inventory_rows(products)
 
     def on_product_click(self, name, price, stock):
         dialog = tk.Toplevel(self.root)
@@ -250,12 +372,24 @@ class AdminDashboard:
         dialog.transient(self.root)
         dialog.overrideredirect(True)
         dialog.withdraw()   # hide until geometry is set — prevents position flash
-        
-        vk = VirtualKeyboard(dialog)
+
+        vk = self._get_shared_keyboard()
+        keyboard_targets = []
 
         def close_dialog():
-            dialog.grab_release()
-            dialog.destroy()
+            self._hide_shared_keyboard_if_target(tuple(keyboard_targets))
+
+            try:
+                if dialog.winfo_exists() and dialog.grab_current() == dialog:
+                    dialog.grab_release()
+            except Exception:
+                pass
+
+            try:
+                if dialog.winfo_exists():
+                    dialog.destroy()
+            except Exception:
+                pass
 
         top_bar = tk.Frame(dialog, bg="white")
         top_bar.pack(fill=tk.X, padx=10, pady=(10, 0))
@@ -286,19 +420,36 @@ class AdminDashboard:
             vk.set_target(ent_stock)
             ent_stock.focus_set()
 
+        keyboard_targets.extend([ent_price, ent_stock])
         ent_price.bind("<Button-1>", focus_price)
         ent_stock.bind("<Button-1>", focus_stock)
         focus_price()
 
-        def save_changes():
+        def save_changes(open_next=False):
             try:
                 new_price = float(ent_price.get())
                 new_stock = float(ent_stock.get())
                 self.db.update_product(name, new_price, new_stock)
-                self.refresh_inventory()
+                self._upsert_inventory_row(name, new_price, new_stock)
+
+                next_item = self._get_next_inventory_item(name) if open_next else None
                 close_dialog()
+
+                if next_item is not None:
+                    next_name, next_price, next_stock = next_item
+                    self.root.after(
+                        90,
+                        lambda n=next_name, p=next_price, s=next_stock: self.on_product_click(n, p, s)
+                    )
             except ValueError:
                 self.show_custom_error(dialog, "Input Error", "Price and Stock must be valid numbers.")
+            except Exception as e:
+                logger.warning("Inventory update failed for %s: %s", name, e)
+                self.show_custom_error(
+                    dialog,
+                    "Database Error",
+                    "Could not save changes right now. Please try again."
+                )
 
         def delete_item():
             confirm_win = tk.Toplevel(dialog)
@@ -318,7 +469,7 @@ class AdminDashboard:
 
             def on_confirm():
                 self.db.delete_product(name)
-                self.refresh_inventory()
+                self._remove_inventory_row(name)
                 confirm_win.destroy()
                 close_dialog()
 
@@ -336,6 +487,12 @@ class AdminDashboard:
         frame_btns = tk.Frame(dialog, bg="white")
         frame_btns.pack(pady=15)
         ttk.Button(frame_btns, text="Save", command=save_changes, style="Primary.TButton").pack(side=tk.LEFT, padx=5)
+        ttk.Button(
+            frame_btns,
+            text="Save and Next",
+            command=lambda: save_changes(open_next=True),
+            style="Primary.TButton"
+        ).pack(side=tk.LEFT, padx=5)
         ttk.Button(frame_btns, text="Delete", command=delete_item, style="Danger.TButton").pack(side=tk.LEFT, padx=5)
         ttk.Button(frame_btns, text="Cancel", command=close_dialog, style="Secondary.TButton").pack(side=tk.LEFT, padx=5)
 
@@ -359,12 +516,24 @@ class AdminDashboard:
         dialog.transient(self.root)
         dialog.overrideredirect(True)
         dialog.withdraw()   # hide until geometry is set — prevents position flash
-        
-        vk = VirtualKeyboard(dialog)
+
+        vk = self._get_shared_keyboard()
+        keyboard_targets = []
 
         def close_dialog():
-            dialog.grab_release()
-            dialog.destroy()
+            self._hide_shared_keyboard_if_target(tuple(keyboard_targets))
+
+            try:
+                if dialog.winfo_exists() and dialog.grab_current() == dialog:
+                    dialog.grab_release()
+            except Exception:
+                pass
+
+            try:
+                if dialog.winfo_exists():
+                    dialog.destroy()
+            except Exception:
+                pass
 
         def attempt_close():
             if ent_name.get().strip() or ent_price.get().strip() or ent_stock.get().strip():
@@ -432,6 +601,7 @@ class AdminDashboard:
         ent_name.bind("<Button-1>", lambda e: focus_field(ent_name))
         ent_price.bind("<Button-1>", lambda e: focus_field(ent_price))
         ent_stock.bind("<Button-1>", lambda e: focus_field(ent_stock))
+        keyboard_targets.extend([ent_name, ent_price, ent_stock])
         focus_field(ent_name) 
 
         def save_new():
@@ -443,12 +613,19 @@ class AdminDashboard:
                 price = float(ent_price.get())
                 stock = float(ent_stock.get())
                 if self.db.add_product(name, price, stock):
-                    self.refresh_inventory()
+                    self._upsert_inventory_row(name, price, stock)
+                    if name not in self.inventory_order:
+                        self.inventory_order.append(name)
+                        self.inventory_order.sort(key=lambda value: str(value).lower())
+                    self._reindex_inventory_rows()
                     close_dialog()
                 else:
                     self.show_custom_error(dialog, "Database Error", "Product already exists or could not be added.")
             except ValueError:
                 self.show_custom_error(dialog, "Input Error", "Price and Stock must be valid numbers.")
+            except Exception as e:
+                logger.warning("Adding product failed for %s: %s", name, e)
+                self.show_custom_error(dialog, "Database Error", "Could not add product right now. Please try again.")
 
         frame_btns = tk.Frame(dialog, bg="white")
         frame_btns.pack(pady=15)
@@ -981,7 +1158,7 @@ class AdminDashboard:
         action_buttons = tk.Frame(status_header, bg="#f8f9fa")
         action_buttons.pack(side=tk.RIGHT)
 
-        action_button_width = 15
+        action_button_width = 13
         ttk.Button(
             action_buttons,
             text="Refresh",
@@ -998,10 +1175,17 @@ class AdminDashboard:
         ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(
             action_buttons,
-            text="Queue Old Sales",
+            text="Retry Failed",
             style="ReportsSecondary.TButton",
             width=action_button_width,
-            command=self.backfill_cloud_history
+            command=self.retry_failed_sync_now
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(
+            action_buttons,
+            text="View Failed",
+            style="ReportsSecondary.TButton",
+            width=action_button_width,
+            command=self.open_failed_sync_items_popup
         ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(
             action_buttons,
@@ -1009,6 +1193,13 @@ class AdminDashboard:
             style="ReportsPrimary.TButton",
             width=action_button_width,
             command=self.open_cloud_reports_popup
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(
+            action_buttons,
+            text="Advanced",
+            style="ReportsSecondary.TButton",
+            width=action_button_width,
+            command=self.open_sync_advanced_actions_popup
         ).pack(side=tk.LEFT)
 
         self.lbl_sync_status = tk.Label(
@@ -1039,11 +1230,49 @@ class AdminDashboard:
         volumes = [x[1] for x in data]
         frequencies = [x[2] for x in data]
 
+        def _label_bars_inside(axis, bars, labels):
+            try:
+                axis.bar_label(
+                    bars,
+                    labels=labels,
+                    label_type="center",
+                    color="white",
+                    fontsize=8,
+                    fontweight="bold"
+                )
+                return
+            except Exception:
+                pass
+
+            # Fallback for environments where bar_label is unavailable.
+            for bar, label in zip(bars, labels):
+                try:
+                    height = float(bar.get_height())
+                except (TypeError, ValueError):
+                    continue
+                if height <= 0:
+                    continue
+                x_pos = bar.get_x() + (bar.get_width() / 2.0)
+                y_pos = height * 0.5
+                axis.text(
+                    x_pos,
+                    y_pos,
+                    str(label),
+                    ha="center",
+                    va="center",
+                    color="white",
+                    fontsize=8,
+                    fontweight="bold",
+                    clip_on=True
+                )
+
         fig = Figure(figsize=(10, 4), dpi=90)
         fig.patch.set_facecolor('white')
 
         ax1 = fig.add_subplot(121)
-        ax1.bar(names, volumes, color="#3498db")
+        volume_bars = ax1.bar(names, volumes, color="#3498db")
+        volume_labels = [f"{float(value):.2f} kg" for value in volumes]
+        _label_bars_inside(ax1, volume_bars, volume_labels)
         ax1.set_facecolor('white')
         ax1.set_title("Top Products by Volume (kg)", fontsize=11, fontweight='bold')
         ax1.set_xlabel("Product")
@@ -1051,7 +1280,9 @@ class AdminDashboard:
         ax1.tick_params(axis='x', rotation=15)
 
         ax2 = fig.add_subplot(122)
-        ax2.bar(names, frequencies, color="#27ae60")
+        frequency_bars = ax2.bar(names, frequencies, color="#27ae60")
+        frequency_labels = [str(int(round(float(value)))) for value in frequencies]
+        _label_bars_inside(ax2, frequency_bars, frequency_labels)
         ax2.set_facecolor('white')
         ax2.set_title("Top Products by Transactions", fontsize=11, fontweight='bold')
         ax2.set_xlabel("Product")
@@ -1095,6 +1326,7 @@ class AdminDashboard:
 
         pending_count = int(queue_status.get("pending_count") or 0)
         failed_count = int(queue_status.get("failed_count") or 0)
+        permanent_failed_count = int(queue_status.get("permanent_failed_count") or 0)
         synced_count = int(queue_status.get("synced_count") or 0)
         queue_last_synced = queue_status.get("last_synced_at") or "Never"
 
@@ -1110,14 +1342,14 @@ class AdminDashboard:
             mode_text = "Enabled but endpoint is missing"
 
         text = (
-            f"Mode: {mode_text}    Pending: {pending_count}    Failed: {failed_count}    "
+            f"Mode: {mode_text}    Pending: {pending_count}    Failed: {failed_count}    Permanent Failed: {permanent_failed_count}    "
             f"Synced: {synced_count}    Last Sync: {last_sync_at}"
         )
         if last_error:
             text = f"{text}\nLast Error: {last_error}"
 
         color = config.SUCCESS_COLOR if pending_count == 0 and failed_count == 0 else config.WARNING_COLOR
-        if failed_count > 0 or (worker_enabled and not endpoint_ok):
+        if failed_count > 0 or permanent_failed_count > 0 or (worker_enabled and not endpoint_ok):
             color = config.DANGER_COLOR
 
         self.lbl_sync_status.config(text=text, fg=color)
@@ -1130,6 +1362,231 @@ class AdminDashboard:
         except Exception as e:
             logger.warning("Cloud sync status auto-refresh failed: %s", e)
         self.root.after(5000, self._schedule_sync_status_refresh)
+
+    def retry_failed_sync_now(self, queue_id=None, limit=200, on_done=None):
+        scope_text = f"queue id {int(queue_id)}" if queue_id is not None else "all failed queue items"
+        self.lbl_sync_status.config(text=f"Retrying {scope_text}...", fg=config.ACCENT_COLOR)
+
+        def _worker():
+            try:
+                reset_count = int(
+                    self.db.retry_failed_sync(
+                        queue_id=queue_id,
+                        limit=max(1, int(limit or 200)),
+                        include_permanent=True,
+                    )
+                )
+
+                cloud_sync = getattr(self.root, "cloud_sync", None)
+                sync_ok = True
+                sync_message = ""
+                if reset_count > 0 and cloud_sync is not None:
+                    sync_ok, sync_message = cloud_sync.sync_now()
+
+                def _finish_ok():
+                    self.refresh_cloud_sync_status()
+                    if reset_count <= 0:
+                        self.lbl_sync_status.config(
+                            text="No failed queue item was available for retry.",
+                            fg=config.WARNING_COLOR,
+                        )
+                    else:
+                        extra = f" | sync: {sync_message}" if sync_message else ""
+                        self.lbl_sync_status.config(
+                            text=f"Retry queued for {reset_count} item(s){extra}",
+                            fg=config.SUCCESS_COLOR if sync_ok else config.WARNING_COLOR,
+                        )
+
+                    if callable(on_done):
+                        on_done(reset_count, sync_ok, sync_message)
+
+                self.root.after(0, _finish_ok)
+            except Exception as e:
+                def _finish_err():
+                    self.refresh_cloud_sync_status()
+                    self.lbl_sync_status.config(
+                        text=f"Retry failed: {e}",
+                        fg=config.DANGER_COLOR,
+                    )
+                    if callable(on_done):
+                        on_done(0, False, str(e))
+
+                self.root.after(0, _finish_err)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def open_sync_advanced_actions_popup(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.configure(bg="white", highlightbackground="#bdc3c7", highlightthickness=2)
+        dialog.transient(self.root)
+        dialog.overrideredirect(True)
+        dialog.attributes("-topmost", True)
+
+        dw, dh = 460, 220
+        sw = config.SCREEN_MAIN_W
+        sh = config.SCREEN_MAIN_H
+        dx = (sw - dw) // 2
+        dy = (sh - dh) // 2
+        dialog.geometry(f"{dw}x{dh}+{dx}+{dy}")
+
+        top = tk.Frame(dialog, bg="white")
+        top.pack(fill=tk.X, padx=12, pady=(10, 6))
+        ttk.Label(top, text="Cloud Sync Advanced Actions", font=("Segoe UI", 12, "bold"), background="white").pack(side=tk.LEFT)
+        tk.Button(top, text="✖", font=("Segoe UI", 12), bg="#e74c3c", fg="white", relief="flat", command=dialog.destroy, width=3).pack(side=tk.RIGHT)
+
+        tk.Label(
+            dialog,
+            text="Use these only for recovery workflows.",
+            font=("Segoe UI", 10),
+            bg="white",
+            fg="#7f8c8d",
+            anchor="w",
+            justify="left",
+        ).pack(fill=tk.X, padx=14, pady=(2, 10))
+
+        actions = tk.Frame(dialog, bg="white")
+        actions.pack(fill=tk.X, padx=14, pady=(0, 8))
+
+        def _run_queue_old_sales():
+            dialog.destroy()
+            self.backfill_cloud_history()
+
+        ttk.Button(actions, text="Queue Old Sales", style="ReportsSecondary.TButton", command=_run_queue_old_sales).pack(fill=tk.X, pady=(0, 8))
+        ttk.Button(actions, text="Close", style="Secondary.TButton", command=dialog.destroy).pack(fill=tk.X)
+
+        dialog.grab_set()
+
+    def open_failed_sync_items_popup(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.configure(bg="white", highlightbackground="#bdc3c7", highlightthickness=2)
+        dialog.transient(self.root)
+        dialog.overrideredirect(True)
+        dialog.attributes("-topmost", True)
+
+        dw, dh = 980, 500
+        sw = config.SCREEN_MAIN_W
+        sh = config.SCREEN_MAIN_H
+        dx = (sw - dw) // 2
+        dy = (sh - dh) // 2
+        dialog.geometry(f"{dw}x{dh}+{dx}+{dy}")
+
+        top = tk.Frame(dialog, bg="white")
+        top.pack(fill=tk.X, padx=12, pady=(10, 6))
+        ttk.Label(top, text="Failed Cloud Sync Queue Items", font=("Segoe UI", 12, "bold"), background="white").pack(side=tk.LEFT)
+        tk.Button(top, text="✖", font=("Segoe UI", 12), bg="#e74c3c", fg="white", relief="flat", command=dialog.destroy, width=3).pack(side=tk.RIGHT)
+
+        table_frame = tk.Frame(dialog, bg="white")
+        table_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
+
+        columns = ("Queue ID", "Status", "Retries", "Next Attempt", "Transaction ID", "Error")
+        tree = ttk.Treeview(table_frame, columns=columns, show="headings", height=11)
+        tree.heading("Queue ID", text="Queue ID")
+        tree.heading("Status", text="Status")
+        tree.heading("Retries", text="Retries")
+        tree.heading("Next Attempt", text="Next Attempt")
+        tree.heading("Transaction ID", text="Transaction ID")
+        tree.heading("Error", text="Error")
+        tree.column("Queue ID", width=80, anchor="center")
+        tree.column("Status", width=110, anchor="center")
+        tree.column("Retries", width=70, anchor="center")
+        tree.column("Next Attempt", width=150, anchor="center")
+        tree.column("Transaction ID", width=180, anchor="center")
+        tree.column("Error", width=360, anchor="w")
+
+        scroll_y = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll_y.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
+
+        error_detail_var = tk.StringVar(value="Select a row to view full error details.")
+        detail_label = tk.Label(
+            dialog,
+            textvariable=error_detail_var,
+            bg="#f8f9fa",
+            fg="#2c3e50",
+            anchor="w",
+            justify="left",
+            wraplength=940,
+            padx=10,
+            pady=8,
+        )
+        detail_label.pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        rows_by_id = {}
+
+        def _load_rows():
+            nonlocal rows_by_id
+            rows = self.db.get_failed_sync_items(limit=250, include_permanent=True)
+            rows_by_id = {int(row["id"]): row for row in rows}
+
+            for item_id in tree.get_children():
+                tree.delete(item_id)
+
+            if not rows:
+                error_detail_var.set("No failed or permanent failed queue rows.")
+                return
+
+            error_detail_var.set("Select a row to view full error details.")
+            for row in rows:
+                raw_error = str(row.get("last_error") or "")
+                short_error = raw_error if len(raw_error) <= 120 else f"{raw_error[:117]}..."
+                tree.insert(
+                    "",
+                    "end",
+                    iid=str(row["id"]),
+                    values=(
+                        row["id"],
+                        row.get("status") or "",
+                        row.get("retry_count") or 0,
+                        row.get("next_attempt_at") or "",
+                        row.get("transaction_id") or "",
+                        short_error,
+                    ),
+                )
+
+        def _on_tree_select(_event=None):
+            selected = tree.selection()
+            if not selected:
+                return
+            queue_id = int(selected[0])
+            row = rows_by_id.get(queue_id)
+            if not row:
+                return
+
+            full_error = str(row.get("last_error") or "No error detail available.")
+            detail_text = (
+                f"Queue {queue_id} | Status: {row.get('status', '')} | "
+                f"Entity: {row.get('entity_type', '')}\n"
+                f"{full_error}"
+            )
+            error_detail_var.set(detail_text)
+
+        tree.bind("<<TreeviewSelect>>", _on_tree_select)
+
+        buttons = tk.Frame(dialog, bg="white")
+        buttons.pack(fill=tk.X, padx=12, pady=(0, 10))
+
+        def _after_retry(_count, _ok, _message):
+            _load_rows()
+
+        def _retry_selected():
+            selected = tree.selection()
+            if not selected:
+                error_detail_var.set("Select one failed row first.")
+                return
+            queue_id = int(selected[0])
+            self.retry_failed_sync_now(queue_id=queue_id, limit=1, on_done=_after_retry)
+
+        def _retry_all():
+            self.retry_failed_sync_now(queue_id=None, limit=250, on_done=_after_retry)
+
+        ttk.Button(buttons, text="Refresh", style="ReportsSecondary.TButton", command=_load_rows).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(buttons, text="Retry Selected", style="ReportsPrimary.TButton", command=_retry_selected).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(buttons, text="Retry All", style="ReportsSecondary.TButton", command=_retry_all).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(buttons, text="Close", style="Secondary.TButton", command=dialog.destroy).pack(side=tk.RIGHT)
+
+        _load_rows()
+        dialog.grab_set()
 
     def sync_cloud_now(self):
         cloud_sync = getattr(self.root, "cloud_sync", None)

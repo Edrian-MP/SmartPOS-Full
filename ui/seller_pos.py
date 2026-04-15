@@ -17,16 +17,29 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import config
 from ui.price_inquiry import PriceInquiryWindow 
+from modules.checkout_service import CheckoutService
 
 logger = logging.getLogger(__name__)
 
 class SellerPOS:
-    def __init__(self, root, db, camera, scale, printer, logout_cb, current_user=None, ai_engine=None):
+    def __init__(
+        self,
+        root,
+        db,
+        camera,
+        scale,
+        printer,
+        logout_cb,
+        current_user=None,
+        ai_engine=None,
+        checkout_service=None,
+    ):
         self.root = root
         self.db = db
         self.camera = camera
         self.scale = scale
         self.printer = printer
+        self.checkout_service = checkout_service or CheckoutService(db, printer)
         self.logout_cb = logout_cb
         user = current_user or {}
         self.current_user = {
@@ -59,6 +72,10 @@ class SellerPOS:
         self._last_weight_transition_ts = 0.0
         self._pending_manual_training_frames = {}
         self._max_manual_training_frames_per_product = 12
+        self._manual_post_sale_training_enabled = bool(
+            getattr(config, "MANUAL_POST_SALE_TRAINING_ENABLED", True)
+        )
+        self._manual_post_sale_training_paused = False
         configured_profile = str(getattr(config, "AI_RECOGNITION_PROFILE", "strict") or "strict").strip().lower()
         self._ai_profile_name = configured_profile if configured_profile in {"strict", "balanced"} else "strict"
         self._ai_profile_presets = {
@@ -100,8 +117,13 @@ class SellerPOS:
         self._last_ai_frame_shapes = []
         self._auto_status_text = ""
         self._auto_status_color = "#27ae60"
+        self._ai_min_cycle_gap_s = max(0.0, float(getattr(config, "AI_MIN_CYCLE_GAP_SECONDS", 0.05)))
+        self._last_ai_inference_completed_at = 0.0
+        self._ai_metrics_enabled = bool(getattr(config, "AI_METRICS_ENABLED", True))
         self._ai_metrics_path = os.path.join(config.BASE_DIR, "data", "ai_metrics.jsonl")
         self._ai_metrics_lock = threading.Lock()
+        self._ai_metrics_file = None
+        self._cart_undo_stack = deque(maxlen=20)
         
         # Reuse app-level AI engine to avoid repeated model loads.
         self.ai = ai_engine
@@ -150,6 +172,7 @@ class SellerPOS:
                 pass
         self._on_price_inquiry_close()
         self.running = False
+        self._close_ai_metrics_writer()
         self.logout_cb()
 
     def setup_ui(self):
@@ -165,6 +188,19 @@ class SellerPOS:
                                   bg="#27ae60", fg="white", relief="flat", padx=12, pady=6,
                                   command=self.toggle_mode)
         self.btn_mode.pack(side=tk.RIGHT, padx=10)
+        self.btn_manual_training = tk.Button(
+            top_bar,
+            text="TRAIN ON",
+            font=("Segoe UI", 10, "bold"),
+            bg="#16a085",
+            fg="white",
+            relief="flat",
+            padx=10,
+            pady=6,
+            command=self.toggle_manual_post_sale_training
+        )
+        self.btn_manual_training.pack(side=tk.RIGHT, padx=5)
+        self._apply_manual_post_sale_training_ui()
 
         # --- MAIN CONTENT ---
         content = ttk.Frame(self.root, style="Main.TFrame", padding=15)
@@ -264,6 +300,7 @@ class SellerPOS:
         btn_frame.pack(side=tk.BOTTOM, fill=tk.X)
         
         ttk.Button(btn_frame, text="VOID SELECTED", style="Danger.TButton", command=self.void_item).pack(fill=tk.X, pady=5)
+        ttk.Button(btn_frame, text="UNDO LAST", style="Secondary.TButton", command=self.undo_last_action).pack(fill=tk.X, pady=5)
         ttk.Button(btn_frame, text="ADD TO CART", style="Primary.TButton", command=self.add_to_cart).pack(fill=tk.X, pady=5)
         ttk.Button(btn_frame, text="CHECKOUT / PRINT", style="Primary.TButton", command=self.checkout).pack(fill=tk.X, pady=(15, 0))
 
@@ -438,16 +475,33 @@ class SellerPOS:
         return f"{truncated:.{decimals}f}%"
 
     def _append_ai_metric(self, metric_payload):
+        if not self._ai_metrics_enabled:
+            return
         if not isinstance(metric_payload, dict):
             return
         try:
-            os.makedirs(os.path.dirname(self._ai_metrics_path), exist_ok=True)
             line = json.dumps(metric_payload, separators=(",", ":"), ensure_ascii=True)
             with self._ai_metrics_lock:
-                with open(self._ai_metrics_path, "a", encoding="utf-8") as metric_file:
-                    metric_file.write(line + "\n")
+                if self._ai_metrics_file is None:
+                    os.makedirs(os.path.dirname(self._ai_metrics_path), exist_ok=True)
+                    # Line-buffered append avoids reopening the file every AI cycle.
+                    self._ai_metrics_file = open(self._ai_metrics_path, "a", encoding="utf-8", buffering=1)
+                self._ai_metrics_file.write(line + "\n")
         except Exception as e:
+            self._close_ai_metrics_writer()
             logger.warning("AI metric write failed: %s", e)
+
+    def _close_ai_metrics_writer(self):
+        with self._ai_metrics_lock:
+            if self._ai_metrics_file is None:
+                return
+            try:
+                self._ai_metrics_file.flush()
+                self._ai_metrics_file.close()
+            except Exception:
+                pass
+            finally:
+                self._ai_metrics_file = None
 
     def _update_weight_transition_state(self, weight_kg, now_ts=None):
         current_ts = time.time() if now_ts is None else float(now_ts)
@@ -506,6 +560,8 @@ class SellerPOS:
 
     def _queue_manual_training_sample(self, product_name):
         if self._mode != "MANUAL":
+            return
+        if not self._is_manual_post_sale_training_active():
             return
         product_label = str(product_name or "").strip()
         if not product_label:
@@ -704,6 +760,39 @@ class SellerPOS:
             self.current_price = 0.0
             self.lbl_selected.config(text="None")
 
+    def _is_manual_post_sale_training_active(self):
+        return self._manual_post_sale_training_enabled and (not self._manual_post_sale_training_paused)
+
+    def toggle_manual_post_sale_training(self):
+        if not self._manual_post_sale_training_enabled:
+            return
+
+        self._manual_post_sale_training_paused = not self._manual_post_sale_training_paused
+        if self._manual_post_sale_training_paused:
+            # Drop queued frames so debug sales cannot trigger delayed training.
+            self._pending_manual_training_frames.clear()
+
+        self._apply_manual_post_sale_training_ui()
+        self._append_ai_metric({
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "event": "manual_training_toggle",
+            "enabled": bool(self._is_manual_post_sale_training_active()),
+        })
+
+    def _apply_manual_post_sale_training_ui(self):
+        if not hasattr(self, 'btn_manual_training') or not self.btn_manual_training.winfo_exists():
+            return
+
+        if not self._manual_post_sale_training_enabled:
+            self.btn_manual_training.config(text="TRAIN LOCKED OFF", bg="#7f8c8d", state=tk.DISABLED)
+            return
+
+        self.btn_manual_training.config(state=tk.NORMAL)
+        if self._manual_post_sale_training_paused:
+            self.btn_manual_training.config(text="TRAIN OFF", bg="#c0392b")
+        else:
+            self.btn_manual_training.config(text="TRAIN ON", bg="#16a085")
+
     def _set_auto_status(self, status_text, color):
         self._auto_status_text = status_text
         self._auto_status_color = color
@@ -732,21 +821,33 @@ class SellerPOS:
     def update_loop(self):
         if not self.running: return
         try:
-            frame = self.camera.get_ui_frame()
+            try:
+                frame = self.camera.get_ui_frame(copy_frame=False)
+            except TypeError:
+                frame = self.camera.get_ui_frame()
+
             if frame is not None and self.cam_container.winfo_exists():
                 try:
                     ai_gate_weight = float(self.scale.get_weight())
                 except Exception:
                     ai_gate_weight = 0.0
                 self._update_weight_transition_state(ai_gate_weight)
-
-                ai_frames = self._get_ai_frames()
-                self._last_camera_count = len(ai_frames)
-                self._last_ai_frame_shapes = [raw_frame.shape[:2] for raw_frame in ai_frames]
+                if hasattr(self.camera, "get_camera_count") and callable(self.camera.get_camera_count):
+                    try:
+                        self._last_camera_count = int(self.camera.get_camera_count() or 0)
+                    except Exception:
+                        pass
 
                 # --- AI PREDICTION: Background Threaded ---
                 self._ai_frame_counter += 1
-                if self._ai_frame_counter >= self._ai_inference_interval and self._mode == "AUTO" and not self._is_predicting:
+                now_ts = time.time()
+                inference_gap_ok = (now_ts - float(self._last_ai_inference_completed_at or 0.0)) >= self._ai_min_cycle_gap_s
+                if (
+                    self._ai_frame_counter >= self._ai_inference_interval
+                    and self._mode == "AUTO"
+                    and not self._is_predicting
+                    and inference_gap_ok
+                ):
                     self._ai_frame_counter = 0
                     self._is_predicting = True
 
@@ -779,39 +880,46 @@ class SellerPOS:
                             self._latest_ai_result['per_frame_detections'] = []
                             self._latest_ai_result['per_frame_predictions'] = []
                             self._is_predicting = False
-                        elif not ai_frames:
-                            self._set_auto_status("Scanning", "#7f8c8d")
-                            self._latest_ai_result['object_detections'] = []
-                            self._latest_ai_result['per_frame_detections'] = []
-                            self._latest_ai_result['per_frame_predictions'] = []
-                            self._is_predicting = False
                         else:
-                            telemetry_context = {
-                                "cycle_started_at": time.time(),
-                                "camera_count": len(ai_frames),
-                                "weight_kg": ai_gate_weight,
-                                "selected_before": self.current_product,
-                                "recent_weight_transition": self._is_recent_weight_transition(),
-                            }
+                            ai_frames = self._get_ai_frames()
+                            self._last_camera_count = len(ai_frames)
+                            self._last_ai_frame_shapes = [raw_frame.shape[:2] for raw_frame in ai_frames]
 
-                            def _run_ai(context=telemetry_context):
-                                ai_start = time.perf_counter()
-                                try:
-                                    detailed_result = self.ai.predict_product_detailed(ai_frames)
-                                except Exception as ai_error:
-                                    logger.warning("AI prediction error: %s", ai_error)
-                                    detailed_result = None
+                            if not ai_frames:
+                                self._set_auto_status("Scanning", "#7f8c8d")
+                                self._latest_ai_result['object_detections'] = []
+                                self._latest_ai_result['per_frame_detections'] = []
+                                self._latest_ai_result['per_frame_predictions'] = []
+                                self._is_predicting = False
+                                ai_frames = []
 
-                                ai_inference_ms = (time.perf_counter() - ai_start) * 1000.0
-                                if isinstance(detailed_result, dict):
-                                    detailed_result["ai_inference_ms"] = ai_inference_ms
+                            if ai_frames:
+                                telemetry_context = {
+                                    "cycle_started_at": time.time(),
+                                    "camera_count": len(ai_frames),
+                                    "weight_kg": ai_gate_weight,
+                                    "selected_before": self.current_product,
+                                    "recent_weight_transition": self._is_recent_weight_transition(),
+                                }
 
-                                self.root.after(
-                                    0,
-                                    lambda result=detailed_result, ctx=context: self._consume_ai_result(result, ctx)
-                                )
+                                def _run_ai(context=telemetry_context):
+                                    ai_start = time.perf_counter()
+                                    try:
+                                        detailed_result = self.ai.predict_product_detailed(ai_frames)
+                                    except Exception as ai_error:
+                                        logger.warning("AI prediction error: %s", ai_error)
+                                        detailed_result = None
 
-                            threading.Thread(target=_run_ai, daemon=True).start()
+                                    ai_inference_ms = (time.perf_counter() - ai_start) * 1000.0
+                                    if isinstance(detailed_result, dict):
+                                        detailed_result["ai_inference_ms"] = ai_inference_ms
+
+                                    self.root.after(
+                                        0,
+                                        lambda result=detailed_result, ctx=context: self._consume_ai_result(result, ctx)
+                                    )
+
+                                threading.Thread(target=_run_ai, daemon=True).start()
 
                 w = self.cam_container.winfo_width()
                 h = self.cam_container.winfo_height()
@@ -855,6 +963,7 @@ class SellerPOS:
         # SAFETY CHECK: Don't process results if the system is shutting down
         if not self.running:
             self._is_predicting = False
+            self._last_ai_inference_completed_at = time.time()
             return
 
         action = None
@@ -862,6 +971,7 @@ class SellerPOS:
             action = self._process_ai_result(detailed_result)
         finally:
             self._is_predicting = False
+            self._last_ai_inference_completed_at = time.time()
 
         self._log_ai_cycle_metrics(detailed_result, telemetry_context, action)
 
@@ -1133,16 +1243,55 @@ class SellerPOS:
 
         popup.grab_set()
 
+    def _notify_cashier(self, message, level="info"):
+        color_map = {
+            "info": "#3498db",
+            "success": "#27ae60",
+            "warning": "#e67e22",
+            "danger": "#c0392b",
+        }
+        color = color_map.get(level, "#3498db")
+        if hasattr(self, "lbl_sel_status") and self.lbl_sel_status.winfo_exists():
+            self.lbl_sel_status.config(text=str(message), fg=color)
+
+    def _snapshot_cart_state(self, reason):
+        snapshot = {
+            "reason": str(reason or ""),
+            "cart": [dict(item) for item in self.cart],
+            "pending_manual_frames": {
+                key: list(value)
+                for key, value in self._pending_manual_training_frames.items()
+            },
+        }
+        self._cart_undo_stack.append(snapshot)
+
+    def undo_last_action(self):
+        if not self._cart_undo_stack:
+            self._notify_cashier("Nothing to undo.", level="warning")
+            return
+
+        state = self._cart_undo_stack.pop()
+        self.cart = [dict(item) for item in state.get("cart", [])]
+        pending_frames = state.get("pending_manual_frames") or {}
+        self._pending_manual_training_frames = {
+            key: list(value) for key, value in pending_frames.items()
+        }
+        self.refresh_cart_tree()
+        self.update_total_label()
+        self._notify_cashier("Last cart action was undone.", level="success")
+
     def add_to_cart(self):
         weight = self.scale.get_weight()
         if not self.current_product:
-            self._show_floating_alert("Missing Info", "Please select a product first.", level="warning")
+            self._notify_cashier("Select a product first.", level="warning")
             return
 
         calc_weight = round(float(weight or 0.0), 2)
         if calc_weight < 0.01:
-            self._show_floating_alert("Weight Error", "Scale is empty.", level="warning")
+            self._notify_cashier("Scale is empty.", level="warning")
             return
+
+        self._snapshot_cart_state("add_to_cart")
 
         price = self.current_price or self.db.get_product_price(self.current_product)
         total = round(calc_weight * price, 2)
@@ -1159,6 +1308,7 @@ class SellerPOS:
         self._queue_manual_training_sample(self.current_product)
         self.refresh_cart_tree()
         self.update_total_label()
+        self._notify_cashier(f"Added {self.current_product} to cart.", level="success")
         
         # Reset current product selection only — mode stays as the user set it
         self._prediction_history.clear()  # fresh start for next item
@@ -1169,56 +1319,17 @@ class SellerPOS:
     def void_item(self):
         selected_item = self.tree.selection()
         if not selected_item:
-            self._show_floating_alert("Selection Error", "Please select an item to remove.", level="warning")
+            self._notify_cashier("Select an item to remove.", level="warning")
             return
+
+        self._snapshot_cart_state("void_item")
         item_values = self.tree.item(selected_item, "values")
         item_name = item_values[0]
-
-        # Custom styled confirmation dialog
-        void_win = tk.Toplevel(self.root)
-        void_win.overrideredirect(True)
-        void_win.attributes('-topmost', True)
-        void_win.transient(self.root)
-        vw, vh = 420, 240
-        void_win.geometry(f"{vw}x{vh}+{(config.SCREEN_MAIN_W-vw)//2}+{(config.SCREEN_MAIN_H-vh)//2}")
-        void_win.configure(bg=config.THEME_COLOR)
-
-        inner = tk.Frame(void_win, bg="white")
-        inner.pack(fill=tk.BOTH, expand=True, padx=3, pady=3)
-
-        hdr = tk.Frame(inner, bg=config.DANGER_COLOR, pady=14)
-        hdr.pack(fill=tk.X)
-        tk.Label(hdr, text="⚠  Confirm Void Item",
-                 font=("Segoe UI", 14, "bold"), bg=config.DANGER_COLOR, fg="white").pack()
-
-        tk.Label(inner, text=f"Remove  \"{item_name}\"  from cart?",
-                 font=("Segoe UI", 13), bg="white", fg=config.THEME_COLOR,
-                 wraplength=360, justify="center").pack(expand=True, pady=10)
-
-        btn_row = tk.Frame(inner, bg="white", padx=30, pady=14)
-        btn_row.pack(fill=tk.X)
-        btn_row.columnconfigure(0, weight=1)
-        btn_row.columnconfigure(1, weight=1)
-
-        def _do_void():
-            void_win.destroy()
-            self.cart = [item for item in self.cart if item['name'] != item_name]
-            self._pending_manual_training_frames.pop(item_name, None)
-            self.refresh_cart_tree()
-            self.update_total_label()
-
-        tk.Button(btn_row, text="✔  YES, REMOVE",
-                  font=("Segoe UI", 12, "bold"),
-                  bg=config.DANGER_COLOR, fg="white", relief="flat",
-                  activebackground="#e74c3c", pady=10,
-                  command=_do_void).grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        tk.Button(btn_row, text="✖  CANCEL",
-                  font=("Segoe UI", 12, "bold"),
-                  bg="#ecf0f1", fg=config.THEME_COLOR, relief="flat",
-                  activebackground="#d5d8dc", pady=10,
-                  command=void_win.destroy).grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-
-        void_win.grab_set()
+        self.cart = [item for item in self.cart if item['name'] != item_name]
+        self._pending_manual_training_frames.pop(item_name, None)
+        self.refresh_cart_tree()
+        self.update_total_label()
+        self._notify_cashier("Item removed. Use Undo Last if needed.", level="info")
 
     def refresh_cart_tree(self):
         for item in self.tree.get_children():
@@ -1440,7 +1551,7 @@ class SellerPOS:
 
         pay_win.grab_set()
 
-    def show_success_popup(self, t_id):
+    def show_success_popup(self, t_id, print_ok=True, print_message="Receipt printed successfully."):
         popup = tk.Toplevel(self.root)
         popup.overrideredirect(True)
         popup.attributes('-topmost', True)
@@ -1472,8 +1583,9 @@ class SellerPOS:
         tk.Label(id_badge, text=t_id, font=("Segoe UI", 15, "bold"),
                  bg="#f0f3f7", fg=config.THEME_COLOR, padx=20, pady=8).pack()
 
-        tk.Label(body, text="Receipt printed successfully.",
-                 font=("Segoe UI", 11), bg="white", fg="#95a5a6").pack(pady=(12, 0))
+        status_color = config.SUCCESS_COLOR if print_ok else config.WARNING_COLOR
+        tk.Label(body, text=str(print_message),
+             font=("Segoe UI", 11), bg="white", fg=status_color, wraplength=320, justify="center").pack(pady=(12, 0))
 
         # Auto-close after 4s; close button
         def _close():
@@ -1490,37 +1602,38 @@ class SellerPOS:
         popup.after(4000, _close)
 
     def finalize(self, total, tendered, payment_method):
-        t_id = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+        t_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S%f")
 
-        finalized_product_names = {
-            str(item.get('name') or '').strip()
-            for item in self.cart
-            if isinstance(item, dict)
-        }
         training_jobs = []
-        for product_name in finalized_product_names:
-            frames = self._pending_manual_training_frames.get(product_name) or []
-            if frames:
-                training_jobs.append((product_name, list(frames)))
+        if self._is_manual_post_sale_training_active():
+            finalized_product_names = {
+                str(item.get('name') or '').strip()
+                for item in self.cart
+                if isinstance(item, dict)
+            }
+            for product_name in finalized_product_names:
+                frames = self._pending_manual_training_frames.get(product_name) or []
+                if frames:
+                    training_jobs.append((product_name, list(frames)))
+        else:
+            self._pending_manual_training_frames.clear()
 
-        self.db.save_transaction(self.cart, payment_method, t_id, self.current_user)
-        for item in self.cart: self.db.deduct_stock(item['name'], item['weight'])
-        seller_name = str((self.current_user or {}).get("name") or "").strip()
         try:
-            self.printer.print_receipt(
+            checkout_result = self.checkout_service.complete_checkout(
                 self.cart,
                 total,
                 tendered,
                 payment_method,
+                user_info=self.current_user,
                 transaction_id=t_id,
-                seller_name=seller_name
             )
-        except TypeError as exc:
-            if "seller_name" not in str(exc):
-                raise
-            self.printer.print_receipt(self.cart, total, tendered, payment_method, t_id)
+        except Exception as e:
+            logger.warning("Checkout failed tx_id=%s error=%s", t_id, e)
+            self._show_floating_alert("Checkout Error", str(e), level="danger")
+            return
 
         self._pending_manual_training_frames.clear()
+        self._cart_undo_stack.clear()
         if training_jobs:
             threading.Thread(
                 target=self._run_post_sale_manual_training,
@@ -1534,4 +1647,8 @@ class SellerPOS:
         self.current_price = 0.0
         self.lbl_selected.config(text="None")
         if hasattr(self.root, 'customer_display'): self.root.customer_display.show_thank_you()
-        self.show_success_popup(t_id)
+        self.show_success_popup(
+            t_id,
+            print_ok=bool(checkout_result.get("print_ok", False)),
+            print_message=str(checkout_result.get("print_message") or "Transaction completed."),
+        )

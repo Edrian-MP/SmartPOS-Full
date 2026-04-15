@@ -33,14 +33,19 @@ create table if not exists public.smartpos_sync_events (
   id bigserial primary key,
   received_at timestamptz,
   queue_id bigint not null,
+  sync_event_id text not null,
+  transaction_id text,
   entity_type text not null,
   sent_at text,
   payload jsonb not null,
   created_at timestamptz not null default now()
 );
 
-create unique index if not exists ux_smartpos_sync_events_queue_id
-  on public.smartpos_sync_events(queue_id);
+create unique index if not exists ux_smartpos_sync_events_sync_event_id
+  on public.smartpos_sync_events(sync_event_id);
+
+create index if not exists idx_smartpos_sync_events_transaction_id
+  on public.smartpos_sync_events(transaction_id);
 
 -- 2) Owner history view ------------------------------------------------------
 create or replace view public.owner_history as

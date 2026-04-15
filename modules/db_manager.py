@@ -1,151 +1,433 @@
-import sqlite3
 import datetime
-import os
-import logging
 import json
+import logging
+import os
+import sqlite3
+import uuid
+from contextlib import contextmanager
+
 from config import DB_PATH
 
 logger = logging.getLogger(__name__)
 
-class DatabaseManager:
-    def __init__(self):
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        self.conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-        self.cursor = self.conn.cursor()
-        self.create_tables()
-        self.check_schema_updates()
-        self.seed_data() 
 
-    def create_tables(self):
-        self.cursor.execute("""
+def _utc_now_str():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+class DatabaseManager:
+    def __init__(self, db_path=None):
+        self.db_path = str(db_path or DB_PATH)
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        self._initialize_database()
+
+    def close(self):
+        # Compatibility: no persistent connection to close.
+        return
+
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    @contextmanager
+    def _connection(self):
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _transaction(self):
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except Exception:
+                conn.rollback()
+                raise
+            else:
+                conn.commit()
+
+    def _initialize_database(self):
+        with self._transaction() as conn:
+            self.create_tables(conn)
+            self.check_schema_updates(conn)
+            self._create_post_migration_objects(conn)
+            self.seed_data(conn)
+
+    def run_integrity_check(self):
+        with self._connection() as conn:
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+            result = str(row[0] if row else "unknown")
+            return result.lower() == "ok", result
+
+    def create_tables(self, conn):
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS products (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE,
-                price REAL,
-                stock REAL,
+                name TEXT NOT NULL UNIQUE,
+                price REAL NOT NULL CHECK(price >= 0),
+                stock REAL NOT NULL CHECK(stock >= 0),
                 image_path TEXT
             )
-        """)
-        self.cursor.execute("""
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS sales (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT,
-                transaction_id TEXT,
-                product_name TEXT,
-                weight REAL,
-                total_price REAL,
-                payment_method TEXT DEFAULT 'Cash',
-                seller_pin TEXT DEFAULT '',
-                seller_name TEXT DEFAULT 'Unknown',
-                seller_role TEXT DEFAULT 'Unknown'
+                timestamp TEXT NOT NULL,
+                transaction_id TEXT NOT NULL,
+                sync_event_id TEXT NOT NULL DEFAULT '',
+                product_name TEXT NOT NULL,
+                weight REAL NOT NULL CHECK(weight > 0),
+                total_price REAL NOT NULL CHECK(total_price >= 0),
+                payment_method TEXT NOT NULL DEFAULT 'Cash',
+                seller_pin TEXT NOT NULL DEFAULT '',
+                seller_name TEXT NOT NULL DEFAULT 'Unknown',
+                seller_role TEXT NOT NULL DEFAULT 'Unknown'
             )
-        """)
-        self.cursor.execute("""
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                transaction_id TEXT NOT NULL UNIQUE,
+                sync_event_id TEXT NOT NULL UNIQUE,
+                timestamp TEXT NOT NULL,
+                payment_method TEXT NOT NULL,
+                seller_pin TEXT NOT NULL DEFAULT '',
+                seller_name TEXT NOT NULL DEFAULT 'Unknown',
+                seller_role TEXT NOT NULL DEFAULT 'Unknown',
+                total_amount REAL NOT NULL CHECK(total_amount >= 0),
+                print_status TEXT NOT NULL DEFAULT 'pending',
+                print_retry_count INTEGER NOT NULL DEFAULT 0,
+                last_print_error TEXT,
+                last_print_attempt_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS users (
                 pin TEXT PRIMARY KEY,
-                role TEXT,
-                name TEXT
+                role TEXT NOT NULL,
+                name TEXT NOT NULL
             )
-        """)
-        self.cursor.execute("""
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS sync_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sync_event_id TEXT,
+                transaction_id TEXT,
                 entity_type TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'pending',
                 retry_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT,
                 last_error TEXT,
                 created_at TEXT NOT NULL,
+                updated_at TEXT,
                 synced_at TEXT
             )
-        """)
-        self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_sales_timestamp ON sales(timestamp)")
-        self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_sales_transaction_id ON sales(transaction_id)")
-        self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_sales_product_name ON sales(product_name)")
-        self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_sync_queue_status ON sync_queue(status)")
-        self.conn.commit()
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS print_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                transaction_id TEXT NOT NULL UNIQUE,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                printed_at TEXT
+            )
+            """
+        )
 
-    def check_schema_updates(self):
-        self._ensure_sales_column("payment_method", "TEXT DEFAULT 'Cash'")
-        self._ensure_sales_column("seller_pin", "TEXT DEFAULT ''")
-        self._ensure_sales_column("seller_name", "TEXT DEFAULT 'Unknown'")
-        self._ensure_sales_column("seller_role", "TEXT DEFAULT 'Unknown'")
+    def _create_post_migration_objects(self, conn):
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_timestamp ON sales(timestamp)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_transaction_id ON sales(transaction_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_sync_event_id ON sales(sync_event_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_product_name ON sales(product_name)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_products_name_norm ON products(LOWER(TRIM(name)))")
 
-    def _ensure_sales_column(self, column_name, column_sql):
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_queue_status ON sync_queue(status)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sync_queue_due ON sync_queue(status, next_attempt_at, id)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_sync_queue_sync_event_id "
+            "ON sync_queue(sync_event_id) WHERE sync_event_id IS NOT NULL AND TRIM(sync_event_id) <> ''"
+        )
+
+        self._deduplicate_sync_queue_sales_events(conn)
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_sync_queue_sales_tx "
+            "ON sync_queue(entity_type, transaction_id) "
+            "WHERE entity_type='sales_transaction' AND transaction_id IS NOT NULL AND TRIM(transaction_id) <> ''"
+        )
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_print_jobs_due ON print_jobs(status, next_attempt_at, id)"
+        )
+
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_products_stock_nonnegative_insert
+            BEFORE INSERT ON products
+            WHEN NEW.stock < 0 OR NEW.price < 0
+            BEGIN
+                SELECT RAISE(ABORT, 'invalid_product_values');
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS trg_products_stock_nonnegative_update
+            BEFORE UPDATE OF stock, price ON products
+            WHEN NEW.stock < 0 OR NEW.price < 0
+            BEGIN
+                SELECT RAISE(ABORT, 'invalid_product_values');
+            END
+            """
+        )
+
+    def check_schema_updates(self, conn):
+        self._ensure_column(conn, "sales", "payment_method", "TEXT NOT NULL DEFAULT 'Cash'")
+        self._ensure_column(conn, "sales", "seller_pin", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column(conn, "sales", "seller_name", "TEXT NOT NULL DEFAULT 'Unknown'")
+        self._ensure_column(conn, "sales", "seller_role", "TEXT NOT NULL DEFAULT 'Unknown'")
+        self._ensure_column(conn, "sales", "sync_event_id", "TEXT NOT NULL DEFAULT ''")
+
+        self._ensure_column(conn, "sync_queue", "sync_event_id", "TEXT")
+        self._ensure_column(conn, "sync_queue", "transaction_id", "TEXT")
+        self._ensure_column(conn, "sync_queue", "next_attempt_at", "TEXT")
+        self._ensure_column(conn, "sync_queue", "updated_at", "TEXT")
+
+        self._backfill_sync_queue_fields(conn)
+        self._backfill_transactions_from_sales(conn)
+
+    def _ensure_column(self, conn, table_name, column_name, column_sql):
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        existing = {str(row[1]) for row in rows}
+        if column_name in existing:
+            return
+
+        logger.info("Updating schema: adding %s.%s", table_name, column_name)
+        conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_sql}")
+
+    def _safe_json_loads(self, payload_json):
+        if payload_json is None:
+            return {}
         try:
-            self.cursor.execute(f"SELECT {column_name} FROM sales LIMIT 1")
-        except sqlite3.OperationalError:
-            logger.info("Updating schema: Adding %s column...", column_name)
-            self.cursor.execute(f"ALTER TABLE sales ADD COLUMN {column_name} {column_sql}")
-            self.conn.commit()
+            parsed = json.loads(str(payload_json))
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
 
-    def seed_data(self):
-        self.seed_users()
-        self.cursor.execute("SELECT count(*) FROM products")
-        if self.cursor.fetchone()[0] == 0:
-            default_items = [
-                ("Apple", 150.00, 100.0),
-                ("Banana", 80.00, 50.0),
-                ("Orange", 120.00, 100.0),
-                ("Mango", 200.00, 50.0)
-            ]
-            self.cursor.executemany("INSERT INTO products (name, price, stock) VALUES (?, ?, ?)", default_items)
-            self.conn.commit()
+    def _deduplicate_sync_queue_sales_events(self, conn):
+        duplicates = conn.execute(
+            """
+            SELECT transaction_id, MIN(id) AS keep_id
+            FROM sync_queue
+            WHERE entity_type='sales_transaction'
+              AND TRIM(COALESCE(transaction_id, '')) <> ''
+            GROUP BY transaction_id
+            HAVING COUNT(*) > 1
+            """
+        ).fetchall()
 
-    def seed_users(self):
-        self.cursor.execute("SELECT COUNT(*) FROM users")
-        user_count_before_seed = self.cursor.fetchone()[0]
+        for tx_id, keep_id in duplicates:
+            conn.execute(
+                """
+                DELETE FROM sync_queue
+                WHERE entity_type='sales_transaction'
+                  AND transaction_id=?
+                  AND id<>?
+                """,
+                (str(tx_id), int(keep_id)),
+            )
+
+    def _backfill_sync_queue_fields(self, conn):
+        rows = conn.execute(
+            """
+            SELECT id, payload_json, COALESCE(sync_event_id, ''), COALESCE(transaction_id, ''),
+                   COALESCE(created_at, ''), COALESCE(updated_at, '')
+            FROM sync_queue
+            """
+        ).fetchall()
+
+        for row in rows:
+            queue_id = int(row[0])
+            payload = self._safe_json_loads(row[1])
+            sync_event_id = str(row[2] or "").strip()
+            transaction_id = str(row[3] or "").strip()
+            created_at = str(row[4] or "").strip() or _utc_now_str()
+            updated_at = str(row[5] or "").strip() or created_at
+
+            if not transaction_id:
+                transaction_id = str(payload.get("transaction_id") or "").strip()
+
+            if not sync_event_id:
+                sync_event_id = str(payload.get("sync_event_id") or "").strip()
+
+            if not sync_event_id:
+                sync_event_id = uuid.uuid4().hex
+
+            conn.execute(
+                """
+                UPDATE sync_queue
+                SET sync_event_id=?, transaction_id=?, created_at=?, updated_at=?
+                WHERE id=?
+                """,
+                (sync_event_id, transaction_id, created_at, updated_at, queue_id),
+            )
+
+    def _backfill_transactions_from_sales(self, conn):
+        rows = conn.execute(
+            """
+            SELECT
+                transaction_id,
+                MIN(timestamp) AS ts,
+                COALESCE(NULLIF(MAX(payment_method), ''), 'Cash') AS payment_method,
+                COALESCE(NULLIF(MAX(seller_pin), ''), '') AS seller_pin,
+                COALESCE(NULLIF(MAX(seller_name), ''), 'Unknown') AS seller_name,
+                COALESCE(NULLIF(MAX(seller_role), ''), 'Unknown') AS seller_role,
+                ROUND(SUM(total_price), 2) AS total_amount,
+                COALESCE(NULLIF(MAX(sync_event_id), ''), '') AS sync_event_id
+            FROM sales
+            WHERE TRIM(COALESCE(transaction_id, '')) <> ''
+            GROUP BY transaction_id
+            """
+        ).fetchall()
+
+        for tx_row in rows:
+            tx_id = str(tx_row[0] or "").strip()
+            if not tx_id:
+                continue
+
+            exists = conn.execute(
+                "SELECT 1 FROM transactions WHERE transaction_id=? LIMIT 1", (tx_id,)
+            ).fetchone()
+            if exists:
+                continue
+
+            sync_event_id = str(tx_row[7] or "").strip() or uuid.uuid4().hex
+            created_at = str(tx_row[1] or "").strip() or _utc_now_str()
+
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO transactions (
+                        transaction_id, sync_event_id, timestamp, payment_method,
+                        seller_pin, seller_name, seller_role, total_amount,
+                        print_status, print_retry_count, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'printed', 0, ?)
+                    """,
+                    (
+                        tx_id,
+                        sync_event_id,
+                        created_at,
+                        str(tx_row[2] or "Cash"),
+                        str(tx_row[3] or ""),
+                        str(tx_row[4] or "Unknown"),
+                        str(tx_row[5] or "Unknown"),
+                        float(tx_row[6] or 0.0),
+                        created_at,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                continue
+
+    def seed_data(self, conn):
+        self.seed_users(conn)
+        count_row = conn.execute("SELECT COUNT(*) FROM products").fetchone()
+        if int(count_row[0] if count_row else 0) > 0:
+            return
+
+        default_items = [
+            ("Apple", 150.00, 100.0),
+            ("Banana", 80.00, 50.0),
+            ("Orange", 120.00, 100.0),
+            ("Mango", 200.00, 50.0),
+        ]
+        for name, price, stock in default_items:
+            conn.execute(
+                "INSERT INTO products (name, price, stock) VALUES (?, ?, ?)",
+                (name, float(price), float(stock)),
+            )
+
+    def seed_users(self, conn):
+        count_row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
+        user_count_before_seed = int(count_row[0] if count_row else 0)
         allow_default_seller_inserts = user_count_before_seed == 0
 
-        self.cursor.execute("SELECT 1 FROM users WHERE role='Owner' LIMIT 1")
-        owner_exists = self.cursor.fetchone() is not None
+        owner_exists = conn.execute(
+            "SELECT 1 FROM users WHERE role='Owner' LIMIT 1"
+        ).fetchone()
         if not owner_exists:
-            self.cursor.execute("SELECT role FROM users WHERE pin='1234' LIMIT 1")
-            existing_pin = self.cursor.fetchone()
-            if existing_pin and existing_pin[0] != "Owner":
+            existing_pin = conn.execute(
+                "SELECT role FROM users WHERE pin='1234' LIMIT 1"
+            ).fetchone()
+            if existing_pin and str(existing_pin[0]) != "Owner":
                 logger.warning(
                     "Skipping bootstrap owner seed: PIN 1234 belongs to role '%s'.",
-                    existing_pin[0]
+                    existing_pin[0],
                 )
             else:
-                self.cursor.execute(
+                conn.execute(
                     "INSERT OR IGNORE INTO users (pin, role, name) VALUES ('1234', 'Owner', 'Admin')"
                 )
 
         default_sellers = [
             ("0000", "Edrian Patulot"),
             ("1111", "Ace Banaag"),
-            ("2222", "Aaron Villaluna")
+            ("2222", "Aaron Villaluna"),
         ]
         for pin, default_name in default_sellers:
-            self.cursor.execute("SELECT role, name FROM users WHERE pin=? LIMIT 1", (pin,))
-            existing = self.cursor.fetchone()
+            existing = conn.execute(
+                "SELECT role, name FROM users WHERE pin=? LIMIT 1", (pin,)
+            ).fetchone()
 
             if not existing:
                 if allow_default_seller_inserts:
-                    self.cursor.execute(
+                    conn.execute(
                         "INSERT INTO users (pin, role, name) VALUES (?, 'Seller', ?)",
-                        (pin, default_name)
+                        (pin, default_name),
                     )
                 continue
 
-            role, name = existing
-            clean_name = str(name).strip() if name is not None else ""
+            role = str(existing[0] or "")
+            clean_name = str(existing[1] or "").strip()
             if role != "Seller":
                 logger.info(
                     "Skipping default seller seed for PIN %s because it belongs to role '%s'.",
                     pin,
-                    role
+                    role,
                 )
                 continue
 
             if self._is_legacy_seller_name(pin, clean_name):
-                self.cursor.execute(
+                conn.execute(
                     "UPDATE users SET name=?, role='Seller' WHERE pin=?",
-                    (default_name, pin)
+                    (default_name, pin),
                 )
-
-        self.conn.commit()
 
     def _is_legacy_seller_name(self, pin, name):
         clean_name = str(name).strip() if name is not None else ""
@@ -153,295 +435,958 @@ class DatabaseManager:
             return True
         return pin == "0000" and clean_name.lower() == "staff"
 
+    def _normalize_product_name(self, name):
+        return " ".join(str(name or "").strip().split())
+
+    def _normalize_product_key(self, name):
+        normalized = self._normalize_product_name(name)
+        return normalized.lower()
+
+    def _normalize_payment_method(self, payment_method):
+        value = " ".join(str(payment_method or "Cash").strip().split())
+        return value or "Cash"
+
+    def _safe_float(self, value, default=0.0):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return float(default)
+
+    def _normalize_cart_items(self, cart):
+        items = []
+        if not isinstance(cart, list):
+            return items
+
+        for item in cart:
+            if not isinstance(item, dict):
+                continue
+
+            name = self._normalize_product_name(item.get("name"))
+            if not name:
+                continue
+
+            weight = self._safe_float(item.get("weight"), 0.0)
+            total_price = self._safe_float(item.get("total"), 0.0)
+            if weight <= 0:
+                continue
+            if total_price < 0:
+                continue
+
+            items.append(
+                {
+                    "name": name,
+                    "name_key": name.lower(),
+                    "weight": round(weight, 4),
+                    "total_price": round(total_price, 2),
+                }
+            )
+
+        return items
+
     # --- INVENTORY ---
     def add_product(self, name, price, stock):
+        normalized_name = self._normalize_product_name(name)
+        normalized_key = self._normalize_product_key(normalized_name)
+        normalized_price = self._safe_float(price, -1)
+        normalized_stock = self._safe_float(stock, -1)
+
+        if not normalized_name:
+            return False
+        if normalized_price < 0 or normalized_stock < 0:
+            return False
+
         try:
-            self.cursor.execute("INSERT INTO products (name, price, stock) VALUES (?, ?, ?)", 
-                                (name, float(price), float(stock)))
-            self.conn.commit()
+            with self._transaction() as conn:
+                existing = conn.execute(
+                    "SELECT 1 FROM products WHERE LOWER(TRIM(name))=? LIMIT 1",
+                    (normalized_key,),
+                ).fetchone()
+                if existing:
+                    return False
+
+                conn.execute(
+                    "INSERT INTO products (name, price, stock) VALUES (?, ?, ?)",
+                    (normalized_name, normalized_price, normalized_stock),
+                )
             return True
         except sqlite3.IntegrityError:
             return False
-        except ValueError as e:
-            logger.warning("add_product invalid value: %s", e)
+        except sqlite3.Error as e:
+            logger.warning("add_product failed: %s", e)
             return False
 
     def delete_product(self, name):
-        self.cursor.execute("DELETE FROM products WHERE name=?", (name,))
-        self.conn.commit()
+        normalized_key = self._normalize_product_key(name)
+        with self._transaction() as conn:
+            conn.execute(
+                "DELETE FROM products WHERE LOWER(TRIM(name))=?",
+                (normalized_key,),
+            )
 
     def update_product(self, name, price, stock):
-        try:
-            self.cursor.execute("UPDATE products SET price=?, stock=? WHERE name=?", 
-                                (float(price), float(stock), name))
-            self.conn.commit()
-        except ValueError as e:
-            logger.warning("update_product invalid value: %s", e)
+        normalized_key = self._normalize_product_key(name)
+        normalized_price = self._safe_float(price, -1)
+        normalized_stock = self._safe_float(stock, -1)
+
+        if normalized_price < 0 or normalized_stock < 0:
+            logger.warning(
+                "update_product rejected invalid values name=%s price=%s stock=%s",
+                name,
+                price,
+                stock,
+            )
+            return
+
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE products SET price=?, stock=? WHERE LOWER(TRIM(name))=?",
+                (normalized_price, normalized_stock, normalized_key),
+            )
 
     def get_all_products(self):
-        self.cursor.execute("SELECT name, price, stock FROM products")
-        return self.cursor.fetchall()
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT name, price, stock FROM products ORDER BY name COLLATE NOCASE ASC"
+            ).fetchall()
+            return rows
 
     def get_product_price(self, name):
-        self.cursor.execute("SELECT price FROM products WHERE name=?", (name,))
-        res = self.cursor.fetchone()
-        return res[0] if res else 0.0
+        normalized_key = self._normalize_product_key(name)
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT price FROM products WHERE LOWER(TRIM(name))=? LIMIT 1",
+                (normalized_key,),
+            ).fetchone()
+            return float(row[0]) if row else 0.0
 
     def deduct_stock(self, name, weight):
-        self.cursor.execute("UPDATE products SET stock = stock - ? WHERE name=?", (weight, name))
-        self.conn.commit()
+        normalized_key = self._normalize_product_key(name)
+        stock_weight = self._safe_float(weight, -1)
+        if stock_weight <= 0:
+            raise ValueError("Weight must be greater than zero.")
 
-    # --- SALES & HISTORY (UPDATED) ---
-    def save_transaction(self, cart, payment_method, transaction_id, user_info=None):
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        user_info = user_info or {}
-        seller_pin = str(user_info.get('pin') or "")
-        seller_name = str(user_info.get('name') or "Unknown")
-        seller_role = str(user_info.get('role') or "Unknown")
-        normalized_items = []
-        for item in cart:
-            item_name = str(item.get('name') or "")
-            item_weight = float(item.get('weight') or 0.0)
-            item_total = float(item.get('total') or 0.0)
-            self.cursor.execute("""
-                INSERT INTO sales (
-                    timestamp, transaction_id, product_name, weight, total_price,
-                    payment_method, seller_pin, seller_name, seller_role
-                ) 
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    ts, transaction_id, item_name, item_weight, item_total,
-                    payment_method, seller_pin, seller_name, seller_role
-                ))
-            normalized_items.append({
-                "product_name": item_name,
-                "weight": round(item_weight, 4),
-                "total_price": round(item_total, 2)
-            })
+        with self._transaction() as conn:
+            result = conn.execute(
+                """
+                UPDATE products
+                SET stock = stock - ?
+                WHERE LOWER(TRIM(name))=?
+                  AND stock >= ?
+                """,
+                (stock_weight, normalized_key, stock_weight),
+            )
+            if result.rowcount != 1:
+                raise ValueError("Insufficient stock or product not found.")
+
+    # --- TRANSACTIONS, PRINT, SYNC ---
+    def _build_sync_payload(
+        self,
+        timestamp,
+        transaction_id,
+        payment_method,
+        seller_pin,
+        seller_name,
+        seller_role,
+        sync_event_id,
+        items,
+    ):
+        return {
+            "timestamp": timestamp,
+            "transaction_id": str(transaction_id or ""),
+            "payment_method": str(payment_method or "Cash"),
+            "sync_event_id": str(sync_event_id or ""),
+            "seller": {
+                "pin": str(seller_pin or ""),
+                "name": str(seller_name or "Unknown"),
+                "role": str(seller_role or "Unknown"),
+            },
+            "items": [
+                {
+                    "product_name": str(item["product_name"]),
+                    "weight": round(float(item["weight"]), 4),
+                    "total_price": round(float(item["total_price"]), 2),
+                }
+                for item in items
+            ],
+        }
+
+    def _enqueue_sync_record_conn(
+        self,
+        conn,
+        entity_type,
+        payload,
+        sync_event_id=None,
+        transaction_id=None,
+    ):
+        payload_json = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+        now = _utc_now_str()
+
+        safe_entity_type = str(entity_type or "generic").strip() or "generic"
+        safe_sync_event_id = str(sync_event_id or payload.get("sync_event_id") or "").strip()
+        safe_tx_id = str(transaction_id or payload.get("transaction_id") or "").strip()
+
+        if not safe_sync_event_id:
+            safe_sync_event_id = uuid.uuid4().hex
 
         try:
-            sync_payload = {
-                "timestamp": ts,
-                "transaction_id": str(transaction_id or ""),
-                "payment_method": str(payment_method or "Cash"),
-                "seller": {
-                    "pin": seller_pin,
-                    "name": seller_name,
-                    "role": seller_role
-                },
-                "items": normalized_items
-            }
-            self.enqueue_sync_record("sales_transaction", sync_payload, commit=False)
-        except Exception as e:
-            logger.warning("save_transaction sync queue enqueue failed: %s", e)
+            result = conn.execute(
+                """
+                INSERT INTO sync_queue (
+                    sync_event_id, transaction_id, entity_type, payload_json,
+                    status, retry_count, next_attempt_at, last_error,
+                    created_at, updated_at, synced_at
+                )
+                VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?, NULL)
+                """,
+                (
+                    safe_sync_event_id,
+                    safe_tx_id,
+                    safe_entity_type,
+                    payload_json,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            return int(result.lastrowid)
+        except sqlite3.IntegrityError:
+            row = conn.execute(
+                "SELECT id FROM sync_queue WHERE sync_event_id=? LIMIT 1",
+                (safe_sync_event_id,),
+            ).fetchone()
+            if row:
+                return int(row[0])
 
-        self.conn.commit()
+            if safe_entity_type == "sales_transaction" and safe_tx_id:
+                row = conn.execute(
+                    """
+                    SELECT id
+                    FROM sync_queue
+                    WHERE entity_type='sales_transaction'
+                      AND transaction_id=?
+                    LIMIT 1
+                    """,
+                    (safe_tx_id,),
+                ).fetchone()
+                if row:
+                    return int(row[0])
 
-    def enqueue_sync_record(self, entity_type, payload, commit=True):
-        payload_json = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
-        created_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.cursor.execute(
-            """
-            INSERT INTO sync_queue (entity_type, payload_json, status, retry_count, created_at)
-            VALUES (?, ?, 'pending', 0, ?)
-            """,
-            (str(entity_type or "generic"), payload_json, created_at)
+            raise
+
+    def enqueue_sync_record(
+        self,
+        entity_type,
+        payload,
+        commit=True,
+        sync_event_id=None,
+        transaction_id=None,
+        conn=None,
+    ):
+        if not isinstance(payload, dict):
+            raise ValueError("Sync payload must be a JSON object.")
+
+        if conn is not None:
+            return self._enqueue_sync_record_conn(
+                conn,
+                entity_type,
+                payload,
+                sync_event_id=sync_event_id,
+                transaction_id=transaction_id,
+            )
+
+        with self._transaction() as tx_conn:
+            return self._enqueue_sync_record_conn(
+                tx_conn,
+                entity_type,
+                payload,
+                sync_event_id=sync_event_id,
+                transaction_id=transaction_id,
+            )
+
+    def create_checkout_transaction(
+        self,
+        cart,
+        payment_method,
+        transaction_id,
+        user_info=None,
+        total_amount=None,
+        tendered=None,
+        create_print_job=True,
+    ):
+        normalized_items = self._normalize_cart_items(cart)
+        if not normalized_items:
+            raise ValueError("Cart is empty or contains invalid items.")
+
+        safe_tx_id = str(transaction_id or "").strip()
+        if not safe_tx_id:
+            raise ValueError("Transaction ID is required.")
+
+        safe_payment_method = self._normalize_payment_method(payment_method)
+        user_info = user_info or {}
+        seller_pin = str(user_info.get("pin") or "").strip()
+        seller_name = str(user_info.get("name") or "Unknown").strip() or "Unknown"
+        seller_role = str(user_info.get("role") or "Unknown").strip() or "Unknown"
+        sync_event_id = uuid.uuid4().hex
+        created_at = _utc_now_str()
+
+        computed_items = []
+        computed_total = 0.0
+
+        with self._transaction() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM transactions WHERE transaction_id=? LIMIT 1",
+                (safe_tx_id,),
+            ).fetchone()
+            if existing:
+                raise ValueError("Transaction already exists.")
+
+            for item in normalized_items:
+                product_row = conn.execute(
+                    """
+                    SELECT name, price, stock
+                    FROM products
+                    WHERE LOWER(TRIM(name))=?
+                    LIMIT 1
+                    """,
+                    (item["name_key"],),
+                ).fetchone()
+
+                if not product_row:
+                    raise ValueError(f"Product not found: {item['name']}")
+
+                canonical_name = str(product_row[0])
+                unit_price = self._safe_float(product_row[1], -1)
+                available_stock = self._safe_float(product_row[2], 0.0)
+                line_weight = self._safe_float(item["weight"], 0.0)
+
+                if unit_price < 0:
+                    raise ValueError(f"Invalid product price for {canonical_name}.")
+                if line_weight <= 0:
+                    raise ValueError(f"Invalid weight for {canonical_name}.")
+                if available_stock < line_weight:
+                    raise ValueError(f"Insufficient stock for {canonical_name}.")
+
+                expected_total = round(unit_price * line_weight, 2)
+                provided_total = self._safe_float(item["total_price"], expected_total)
+                if abs(provided_total - expected_total) > 0.05:
+                    logger.warning(
+                        "Transaction line total adjusted product=%s tx=%s provided=%.2f expected=%.2f",
+                        canonical_name,
+                        safe_tx_id,
+                        provided_total,
+                        expected_total,
+                    )
+                line_total = expected_total
+
+                update_result = conn.execute(
+                    """
+                    UPDATE products
+                    SET stock = stock - ?
+                    WHERE LOWER(TRIM(name))=?
+                      AND stock >= ?
+                    """,
+                    (line_weight, item["name_key"], line_weight),
+                )
+                if update_result.rowcount != 1:
+                    raise ValueError(f"Insufficient stock for {canonical_name}.")
+
+                conn.execute(
+                    """
+                    INSERT INTO sales (
+                        timestamp, transaction_id, sync_event_id, product_name,
+                        weight, total_price, payment_method, seller_pin,
+                        seller_name, seller_role
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        created_at,
+                        safe_tx_id,
+                        sync_event_id,
+                        canonical_name,
+                        round(line_weight, 4),
+                        line_total,
+                        safe_payment_method,
+                        seller_pin,
+                        seller_name,
+                        seller_role,
+                    ),
+                )
+
+                computed_items.append(
+                    {
+                        "product_name": canonical_name,
+                        "weight": round(line_weight, 4),
+                        "total_price": line_total,
+                    }
+                )
+                computed_total = round(computed_total + line_total, 2)
+
+            safe_total = computed_total if total_amount is None else self._safe_float(total_amount, computed_total)
+            if safe_total < 0:
+                raise ValueError("Invalid transaction total.")
+            if abs(safe_total - computed_total) > 0.05:
+                logger.warning(
+                    "Transaction total adjusted tx=%s provided=%.2f expected=%.2f",
+                    safe_tx_id,
+                    safe_total,
+                    computed_total,
+                )
+                safe_total = computed_total
+
+            conn.execute(
+                """
+                INSERT INTO transactions (
+                    transaction_id, sync_event_id, timestamp, payment_method,
+                    seller_pin, seller_name, seller_role, total_amount,
+                    print_status, print_retry_count, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    safe_tx_id,
+                    sync_event_id,
+                    created_at,
+                    safe_payment_method,
+                    seller_pin,
+                    seller_name,
+                    seller_role,
+                    round(safe_total, 2),
+                    "pending" if create_print_job else "printed",
+                    created_at,
+                ),
+            )
+
+            sync_payload = self._build_sync_payload(
+                created_at,
+                safe_tx_id,
+                safe_payment_method,
+                seller_pin,
+                seller_name,
+                seller_role,
+                sync_event_id,
+                computed_items,
+            )
+
+            queue_id = self._enqueue_sync_record_conn(
+                conn,
+                "sales_transaction",
+                sync_payload,
+                sync_event_id=sync_event_id,
+                transaction_id=safe_tx_id,
+            )
+
+            if create_print_job:
+                print_payload = {
+                    "cart": [
+                        {
+                            "name": item["product_name"],
+                            "weight": item["weight"],
+                            "total": item["total_price"],
+                        }
+                        for item in computed_items
+                    ],
+                    "grand_total": round(safe_total, 2),
+                    "tendered": None if tendered is None else round(self._safe_float(tendered, 0.0), 2),
+                    "payment_method": safe_payment_method,
+                    "transaction_id": safe_tx_id,
+                    "seller_name": seller_name,
+                }
+                conn.execute(
+                    """
+                    INSERT INTO print_jobs (
+                        transaction_id, payload_json, status, retry_count,
+                        next_attempt_at, last_error, created_at, updated_at, printed_at
+                    )
+                    VALUES (?, ?, 'pending', 0, ?, NULL, ?, ?, NULL)
+                    """,
+                    (
+                        safe_tx_id,
+                        json.dumps(print_payload, ensure_ascii=True, separators=(",", ":")),
+                        created_at,
+                        created_at,
+                        created_at,
+                    ),
+                )
+
+        return {
+            "transaction_id": safe_tx_id,
+            "sync_event_id": sync_event_id,
+            "queue_id": int(queue_id),
+            "total_amount": round(computed_total, 2),
+            "items": computed_items,
+            "print_status": "pending" if create_print_job else "printed",
+        }
+
+    def save_transaction(self, cart, payment_method, transaction_id, user_info=None):
+        return self.create_checkout_transaction(
+            cart,
+            payment_method,
+            transaction_id,
+            user_info=user_info,
+            total_amount=None,
+            tendered=None,
+            create_print_job=False,
         )
-        if commit:
-            self.conn.commit()
+
+    def get_print_job(self, transaction_id):
+        tx_id = str(transaction_id or "").strip()
+        if not tx_id:
+            return None
+
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT id, transaction_id, payload_json, status, retry_count,
+                       next_attempt_at, last_error, created_at, updated_at, printed_at
+                FROM print_jobs
+                WHERE transaction_id=?
+                LIMIT 1
+                """,
+                (tx_id,),
+            ).fetchone()
+
+        if not row:
+            return None
+
+        return {
+            "id": int(row[0]),
+            "transaction_id": str(row[1]),
+            "payload": self._safe_json_loads(row[2]),
+            "status": str(row[3] or "pending"),
+            "retry_count": int(row[4] or 0),
+            "next_attempt_at": row[5],
+            "last_error": row[6],
+            "created_at": row[7],
+            "updated_at": row[8],
+            "printed_at": row[9],
+        }
+
+    def get_due_print_jobs(self, limit=10, max_retries=5):
+        safe_limit = max(1, int(limit or 10))
+        safe_max_retries = max(1, int(max_retries or 5))
+        now = _utc_now_str()
+
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, transaction_id, payload_json, status, retry_count,
+                       next_attempt_at, last_error
+                FROM print_jobs
+                WHERE status IN ('pending', 'failed')
+                  AND retry_count < ?
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (safe_max_retries, now, safe_limit),
+            ).fetchall()
+
+        jobs = []
+        for row in rows:
+            jobs.append(
+                {
+                    "id": int(row[0]),
+                    "transaction_id": str(row[1]),
+                    "payload": self._safe_json_loads(row[2]),
+                    "status": str(row[3] or "pending"),
+                    "retry_count": int(row[4] or 0),
+                    "next_attempt_at": row[5],
+                    "last_error": row[6],
+                }
+            )
+        return jobs
+
+    def mark_print_job_printed(self, transaction_id):
+        tx_id = str(transaction_id or "").strip()
+        if not tx_id:
+            return False
+
+        now = _utc_now_str()
+        with self._transaction() as conn:
+            result = conn.execute(
+                """
+                UPDATE print_jobs
+                SET status='printed', retry_count=retry_count,
+                    last_error=NULL, updated_at=?, printed_at=?, next_attempt_at=NULL
+                WHERE transaction_id=?
+                """,
+                (now, now, tx_id),
+            )
+            conn.execute(
+                """
+                UPDATE transactions
+                SET print_status='printed', last_print_error=NULL,
+                    last_print_attempt_at=?, print_retry_count=0
+                WHERE transaction_id=?
+                """,
+                (now, tx_id),
+            )
+            return result.rowcount == 1
+
+    def mark_print_job_failed(
+        self,
+        transaction_id,
+        error_message,
+        retry_count,
+        next_attempt_at,
+        permanent=False,
+    ):
+        tx_id = str(transaction_id or "").strip()
+        if not tx_id:
+            return False
+
+        now = _utc_now_str()
+        safe_status = "failed" if not permanent else "failed"
+        safe_error = str(error_message or "")[:500]
+
+        with self._transaction() as conn:
+            result = conn.execute(
+                """
+                UPDATE print_jobs
+                SET status=?, retry_count=?, last_error=?,
+                    next_attempt_at=?, updated_at=?
+                WHERE transaction_id=?
+                """,
+                (safe_status, int(retry_count), safe_error, next_attempt_at, now, tx_id),
+            )
+            conn.execute(
+                """
+                UPDATE transactions
+                SET print_status='failed', print_retry_count=?,
+                    last_print_error=?, last_print_attempt_at=?
+                WHERE transaction_id=?
+                """,
+                (int(retry_count), safe_error, now, tx_id),
+            )
+            return result.rowcount == 1
 
     def get_sync_queue_status(self):
-        self.cursor.execute(
-            """
-            SELECT
-                SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_count,
-                SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count,
-                SUM(CASE WHEN status='synced' THEN 1 ELSE 0 END) AS synced_count,
-                MAX(synced_at) AS last_synced_at
-            FROM sync_queue
-            """
-        )
-        row = self.cursor.fetchone() or (0, 0, 0, None)
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending_count,
+                    SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count,
+                    SUM(CASE WHEN status='permanent_failed' THEN 1 ELSE 0 END) AS permanent_failed_count,
+                    SUM(CASE WHEN status='synced' THEN 1 ELSE 0 END) AS synced_count,
+                    MAX(synced_at) AS last_synced_at
+                FROM sync_queue
+                """
+            ).fetchone() or (0, 0, 0, 0, None)
+
         return {
             "pending_count": int(row[0] or 0),
             "failed_count": int(row[1] or 0),
-            "synced_count": int(row[2] or 0),
-            "last_synced_at": row[3]
+            "permanent_failed_count": int(row[2] or 0),
+            "synced_count": int(row[3] or 0),
+            "last_synced_at": row[4],
         }
 
-    def backfill_sales_to_sync_queue(self, limit=None):
+    def get_failed_sync_items(self, limit=100, include_permanent=True):
+        safe_limit = max(1, int(limit or 100))
+        statuses = ["failed"]
+        if include_permanent:
+            statuses.append("permanent_failed")
+
+        placeholder = ",".join("?" for _ in statuses)
+        query = f"""
+            SELECT
+                id, status, retry_count, next_attempt_at, last_error,
+                entity_type, transaction_id, sync_event_id, updated_at, created_at
+            FROM sync_queue
+            WHERE status IN ({placeholder})
+            ORDER BY id DESC
+            LIMIT ?
         """
-        Enqueue historical sales transactions that were not yet inserted into sync_queue.
-        Returns number of transactions queued for sync.
-        """
-        synced_tx_ids = set()
-        try:
-            self.cursor.execute(
+
+        with self._connection() as conn:
+            rows = conn.execute(query, (*statuses, safe_limit)).fetchall()
+
+        result = []
+        for row in rows:
+            result.append(
+                {
+                    "id": int(row[0]),
+                    "status": str(row[1] or ""),
+                    "retry_count": int(row[2] or 0),
+                    "next_attempt_at": row[3],
+                    "last_error": row[4],
+                    "entity_type": str(row[5] or ""),
+                    "transaction_id": str(row[6] or ""),
+                    "sync_event_id": str(row[7] or ""),
+                    "updated_at": row[8],
+                    "created_at": row[9],
+                }
+            )
+        return result
+
+    def _retry_sync_rows(self, statuses, queue_id=None, limit=100):
+        allowed = {"failed", "permanent_failed"}
+        safe_statuses = [status for status in statuses if status in allowed]
+        if not safe_statuses:
+            return 0
+
+        safe_limit = max(1, int(limit or 100))
+        now = _utc_now_str()
+        placeholder = ",".join("?" for _ in safe_statuses)
+
+        with self._transaction() as conn:
+            if queue_id is not None:
+                query = f"""
+                    UPDATE sync_queue
+                    SET status='pending', retry_count=0, next_attempt_at=?,
+                        last_error=NULL, updated_at=?
+                    WHERE id=? AND status IN ({placeholder})
                 """
-                SELECT DISTINCT json_extract(payload_json, '$.transaction_id')
+                params = [now, now, int(queue_id), *safe_statuses]
+                result = conn.execute(query, tuple(params))
+                return int(result.rowcount)
+
+            query = f"""
+                UPDATE sync_queue
+                SET status='pending', retry_count=0, next_attempt_at=?,
+                    last_error=NULL, updated_at=?
+                WHERE id IN (
+                    SELECT id
+                    FROM sync_queue
+                    WHERE status IN ({placeholder})
+                    ORDER BY id ASC
+                    LIMIT ?
+                )
+            """
+            params = [now, now, *safe_statuses, safe_limit]
+            result = conn.execute(query, tuple(params))
+            return int(result.rowcount)
+
+    def retry_failed_sync(self, queue_id=None, limit=100, include_permanent=True):
+        statuses = ["failed"]
+        if include_permanent:
+            statuses.append("permanent_failed")
+        return self._retry_sync_rows(statuses, queue_id=queue_id, limit=limit)
+
+    def retry_permanently_failed_sync(self, queue_id=None, limit=100):
+        return self._retry_sync_rows(["permanent_failed"], queue_id=queue_id, limit=limit)
+
+    def backfill_sales_to_sync_queue(self, limit=None):
+        with self._transaction() as conn:
+            existing_tx_ids = set()
+            existing_rows = conn.execute(
+                """
+                SELECT transaction_id, payload_json
                 FROM sync_queue
                 WHERE entity_type='sales_transaction'
-                  AND json_extract(payload_json, '$.transaction_id') IS NOT NULL
-                  AND TRIM(json_extract(payload_json, '$.transaction_id')) <> ''
                 """
-            )
-            synced_tx_ids = {
-                str(row[0]).strip()
-                for row in (self.cursor.fetchall() or [])
-                if row and row[0] is not None and str(row[0]).strip()
-            }
-        except sqlite3.Error as e:
-            logger.warning("backfill read existing sync tx IDs failed: %s", e)
+            ).fetchall()
+            for row in existing_rows:
+                tx_id = str(row[0] or "").strip()
+                if not tx_id:
+                    payload = self._safe_json_loads(row[1])
+                    tx_id = str(payload.get("transaction_id") or "").strip()
+                if tx_id:
+                    existing_tx_ids.add(tx_id)
 
-        query = """
-            SELECT
-                transaction_id,
-                MIN(timestamp) AS ts,
-                MAX(payment_method) AS payment_method,
-                COALESCE(NULLIF(MAX(seller_pin), ''), '') AS seller_pin,
-                COALESCE(NULLIF(MAX(seller_name), ''), 'Unknown') AS seller_name,
-                COALESCE(NULLIF(MAX(seller_role), ''), 'Unknown') AS seller_role
-            FROM sales
-            WHERE TRIM(COALESCE(transaction_id, '')) <> ''
-            GROUP BY transaction_id
-            ORDER BY MIN(timestamp) ASC
-        """
-        if limit is not None:
-            query += f" LIMIT {max(1, int(limit))}"
+            query = """
+                SELECT
+                    transaction_id,
+                    MIN(timestamp) AS ts,
+                    COALESCE(NULLIF(MAX(payment_method), ''), 'Cash') AS payment_method,
+                    COALESCE(NULLIF(MAX(seller_pin), ''), '') AS seller_pin,
+                    COALESCE(NULLIF(MAX(seller_name), ''), 'Unknown') AS seller_name,
+                    COALESCE(NULLIF(MAX(seller_role), ''), 'Unknown') AS seller_role,
+                    ROUND(SUM(total_price), 2) AS total_amount,
+                    COALESCE(NULLIF(MAX(sync_event_id), ''), '') AS sync_event_id
+                FROM sales
+                WHERE TRIM(COALESCE(transaction_id, '')) <> ''
+                GROUP BY transaction_id
+                ORDER BY MIN(timestamp) ASC
+            """
+            params = []
+            if limit is not None:
+                query += " LIMIT ?"
+                params.append(max(1, int(limit)))
 
-        self.cursor.execute(query)
-        tx_rows = self.cursor.fetchall() or []
-        queued_count = 0
+            tx_rows = conn.execute(query, tuple(params)).fetchall()
+            queued_count = 0
 
-        for tx_row in tx_rows:
-            tx_id = str(tx_row[0] or "").strip()
-            if not tx_id or tx_id in synced_tx_ids:
-                continue
+            for tx_row in tx_rows:
+                tx_id = str(tx_row[0] or "").strip()
+                if not tx_id or tx_id in existing_tx_ids:
+                    continue
 
-            self.cursor.execute(
+                item_rows = conn.execute(
+                    """
+                    SELECT product_name, weight, total_price
+                    FROM sales
+                    WHERE transaction_id=?
+                    ORDER BY id ASC
+                    """,
+                    (tx_id,),
+                ).fetchall()
+                if not item_rows:
+                    continue
+
+                items = []
+                for product_name, weight, total_price in item_rows:
+                    items.append(
+                        {
+                            "product_name": str(product_name or ""),
+                            "weight": round(self._safe_float(weight, 0.0), 4),
+                            "total_price": round(self._safe_float(total_price, 0.0), 2),
+                        }
+                    )
+
+                sync_event_id = str(tx_row[7] or "").strip() or uuid.uuid4().hex
+                payload = self._build_sync_payload(
+                    str(tx_row[1] or _utc_now_str()),
+                    tx_id,
+                    str(tx_row[2] or "Cash"),
+                    str(tx_row[3] or ""),
+                    str(tx_row[4] or "Unknown"),
+                    str(tx_row[5] or "Unknown"),
+                    sync_event_id,
+                    items,
+                )
+
+                try:
+                    self._enqueue_sync_record_conn(
+                        conn,
+                        "sales_transaction",
+                        payload,
+                        sync_event_id=sync_event_id,
+                        transaction_id=tx_id,
+                    )
+                    queued_count += 1
+                    existing_tx_ids.add(tx_id)
+                except sqlite3.IntegrityError:
+                    continue
+
+            return queued_count
+
+    # --- REPORTS / HISTORY ---
+    def get_fastest_moving_items(self):
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    p.name AS product_name,
+                    SUM(s.weight) AS total_vol,
+                    COUNT(*) AS freq
+                FROM sales s
+                INNER JOIN products p
+                    ON LOWER(TRIM(p.name)) = LOWER(TRIM(s.product_name))
+                GROUP BY p.name
+                ORDER BY total_vol DESC
+                LIMIT 5
+                """
+            ).fetchall()
+            return rows
+
+    def get_daily_sales_summary(self):
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT date(timestamp) as sale_date,
+                       COUNT(DISTINCT transaction_id) as num_transactions,
+                       ROUND(SUM(total_price), 2) as revenue
+                FROM sales
+                GROUP BY sale_date
+                ORDER BY sale_date DESC
+                LIMIT 30
+                """
+            ).fetchall()
+            return rows
+
+    def get_history_grouped(self, days_filter=None):
+        query = (
+            "SELECT "
+            "MIN(timestamp), "
+            "transaction_id, "
+            "COUNT(product_name), "
+            "ROUND(SUM(total_price), 2), "
+            "COALESCE(NULLIF(MAX(seller_name), ''), 'Unknown') || ' (' || "
+            "COALESCE(NULLIF(MAX(seller_role), ''), 'Unknown') || ')' AS seller, "
+            "MAX(payment_method) "
+            "FROM sales"
+        )
+
+        params = []
+        if days_filter:
+            query += " WHERE timestamp >= date('now', ?)"
+            params.append(f"-{int(days_filter)} days")
+
+        query += " GROUP BY transaction_id ORDER BY MIN(timestamp) DESC"
+
+        with self._connection() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+            return rows
+
+    def get_transaction_details(self, transaction_id):
+        tx_id = str(transaction_id or "").strip()
+        with self._connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT product_name, weight, total_price
                 FROM sales
                 WHERE transaction_id=?
                 ORDER BY id ASC
                 """,
-                (tx_id,)
-            )
-            item_rows = self.cursor.fetchall() or []
-            if not item_rows:
-                continue
+                (tx_id,),
+            ).fetchall()
+            return rows
 
-            items = []
-            for product_name, weight, total_price in item_rows:
-                items.append({
-                    "product_name": str(product_name or ""),
-                    "weight": round(float(weight or 0.0), 4),
-                    "total_price": round(float(total_price or 0.0), 2),
-                })
-
-            payload = {
-                "timestamp": str(tx_row[1] or ""),
-                "transaction_id": tx_id,
-                "payment_method": str(tx_row[2] or "Cash"),
-                "seller": {
-                    "pin": str(tx_row[3] or ""),
-                    "name": str(tx_row[4] or "Unknown"),
-                    "role": str(tx_row[5] or "Unknown"),
-                },
-                "items": items,
-            }
-            self.enqueue_sync_record("sales_transaction", payload, commit=False)
-            queued_count += 1
-
-        if queued_count > 0:
-            self.conn.commit()
-        return queued_count
-
-    def get_fastest_moving_items(self):
-        self.cursor.execute("""
-            SELECT product_name, SUM(weight) as total_vol, COUNT(*) as freq 
-            FROM sales 
-            GROUP BY product_name 
-            ORDER BY total_vol DESC LIMIT 5
-        """)
-        return self.cursor.fetchall()
-
-    def get_daily_sales_summary(self):
-        """Returns per-day aggregates: date, number of transactions, total revenue."""
-        self.cursor.execute("""
-            SELECT date(timestamp) as sale_date,
-                   COUNT(DISTINCT transaction_id) as num_transactions,
-                   ROUND(SUM(total_price), 2) as revenue
-            FROM sales
-            GROUP BY sale_date
-            ORDER BY sale_date DESC
-            LIMIT 30
-        """)
-        return self.cursor.fetchall()
-
-    def get_history_grouped(self, days_filter=None):
-        query = """
-            SELECT
-                MIN(timestamp),
-                transaction_id,
-                COUNT(product_name),
-                ROUND(SUM(total_price), 2),
-                COALESCE(NULLIF(MAX(seller_name), ''), 'Unknown') || ' (' ||
-                COALESCE(NULLIF(MAX(seller_role), ''), 'Unknown') || ')' AS seller,
-                MAX(payment_method)
-            FROM sales
-        """
-        if days_filter:
-            query += f" WHERE timestamp >= date('now', '-{int(days_filter)} days')"
-
-        query += """
-            GROUP BY transaction_id
-            ORDER BY MIN(timestamp) DESC
-        """
-        self.cursor.execute(query)
-        return self.cursor.fetchall()
-
-    def get_transaction_details(self, transaction_id):
-        self.cursor.execute("SELECT product_name, weight, total_price FROM sales WHERE transaction_id=?", (transaction_id,))
-        return self.cursor.fetchall()
-
+    # --- USERS ---
     def get_user_by_pin(self, pin):
-        self.cursor.execute("SELECT pin, role, name FROM users WHERE pin=?", (pin,))
-        res = self.cursor.fetchone()
-        if not res:
+        safe_pin = str(pin).strip()
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT pin, role, name FROM users WHERE pin=? LIMIT 1",
+                (safe_pin,),
+            ).fetchone()
+
+        if not row:
             return None
-        return {"pin": res[0], "role": res[1], "name": res[2]}
+        return {"pin": str(row[0]), "role": str(row[1]), "name": str(row[2])}
 
     def _is_valid_pin(self, pin):
-        pin = str(pin).strip()
-        return len(pin) == 4 and pin.isdigit()
+        safe_pin = str(pin).strip()
+        return len(safe_pin) == 4 and safe_pin.isdigit()
 
     def _normalize_seller_name(self, name):
         return str(name).strip().lower() if name is not None else ""
 
-    def _get_seller_name_matches(self, name):
+    def _get_seller_name_matches_with_conn(self, conn, name):
         normalized_name = self._normalize_seller_name(name)
         if not normalized_name:
             return []
 
-        self.cursor.execute("""
+        rows = conn.execute(
+            """
             SELECT pin, name
             FROM users
             WHERE role='Seller'
               AND LOWER(TRIM(COALESCE(name, ''))) = ?
             ORDER BY pin ASC
-        """, (normalized_name,))
-        rows = self.cursor.fetchall()
+            """,
+            (normalized_name,),
+        ).fetchall()
         return [{"pin": str(row[0]), "name": str(row[1] or "")} for row in rows]
 
+    def _get_seller_name_matches(self, name):
+        with self._connection() as conn:
+            return self._get_seller_name_matches_with_conn(conn, name)
+
     def get_seller_accounts(self):
-        self.cursor.execute("""
-            SELECT pin, name
-            FROM users
-            WHERE role='Seller'
-            ORDER BY name COLLATE NOCASE ASC, pin ASC
-        """)
-        return self.cursor.fetchall()
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT pin, name
+                FROM users
+                WHERE role='Seller'
+                ORDER BY name COLLATE NOCASE ASC, pin ASC
+                """
+            ).fetchall()
+            return rows
 
     def upsert_seller_account(self, pin, name):
         pin = str(pin).strip()
@@ -452,34 +1397,44 @@ class DatabaseManager:
         if not name:
             return False, "Name cannot be empty."
 
-        self.cursor.execute("SELECT role FROM users WHERE pin=?", (pin,))
-        existing_pin_account = self.cursor.fetchone()
-        existing_name_matches = self._get_seller_name_matches(name)
-        if len(existing_name_matches) > 1:
-            return False, "Duplicate seller names exist. Select a seller and use Update Seller."
-        existing_name_account = existing_name_matches[0] if existing_name_matches else None
-
-        if existing_pin_account and existing_pin_account[0] != "Seller":
-            return False, "PIN belongs to a non-seller account."
-
         try:
-            if existing_name_account and existing_name_account["pin"] != pin:
-                if existing_pin_account:
-                    return False, "PIN is already in use by another seller account."
-                self.cursor.execute(
-                    "UPDATE users SET pin=?, name=?, role='Seller' WHERE pin=? AND role='Seller'",
-                    (pin, name, existing_name_account["pin"])
-                )
-                if self.cursor.rowcount != 1:
-                    return False, "Seller account not found."
-                message = "Seller account updated successfully."
-            elif existing_pin_account:
-                self.cursor.execute("UPDATE users SET name=?, role='Seller' WHERE pin=?", (name, pin))
-                message = "Seller account updated successfully."
-            else:
-                self.cursor.execute("INSERT INTO users (pin, role, name) VALUES (?, 'Seller', ?)", (pin, name))
-                message = "Seller account added successfully."
-            self.conn.commit()
+            with self._transaction() as conn:
+                existing_pin_account = conn.execute(
+                    "SELECT role FROM users WHERE pin=?",
+                    (pin,),
+                ).fetchone()
+
+                existing_name_matches = self._get_seller_name_matches_with_conn(conn, name)
+                if len(existing_name_matches) > 1:
+                    return False, "Duplicate seller names exist. Select a seller and use Update Seller."
+                existing_name_account = existing_name_matches[0] if existing_name_matches else None
+
+                if existing_pin_account and str(existing_pin_account[0]) != "Seller":
+                    return False, "PIN belongs to a non-seller account."
+
+                if existing_name_account and existing_name_account["pin"] != pin:
+                    if existing_pin_account:
+                        return False, "PIN is already in use by another seller account."
+                    result = conn.execute(
+                        "UPDATE users SET pin=?, name=?, role='Seller' WHERE pin=? AND role='Seller'",
+                        (pin, name, existing_name_account["pin"]),
+                    )
+                    if result.rowcount != 1:
+                        return False, "Seller account not found."
+                    message = "Seller account updated successfully."
+                elif existing_pin_account:
+                    conn.execute(
+                        "UPDATE users SET name=?, role='Seller' WHERE pin=?",
+                        (name, pin),
+                    )
+                    message = "Seller account updated successfully."
+                else:
+                    conn.execute(
+                        "INSERT INTO users (pin, role, name) VALUES (?, 'Seller', ?)",
+                        (pin, name),
+                    )
+                    message = "Seller account added successfully."
+
             return True, message
         except sqlite3.IntegrityError:
             return False, "PIN is already in use by another account."
@@ -499,39 +1454,44 @@ class DatabaseManager:
         if not new_name:
             return False, "Name cannot be empty."
 
-        self.cursor.execute("SELECT role, name FROM users WHERE pin=?", (current_pin,))
-        current_account = self.cursor.fetchone()
-        if not current_account:
-            return False, "Seller account not found."
-        if current_account[0] != "Seller":
-            return False, "Only seller accounts can be updated."
-
-        self.cursor.execute("SELECT role FROM users WHERE pin=?", (new_pin,))
-        pin_conflict = self.cursor.fetchone()
-        if pin_conflict and new_pin != current_pin:
-            if pin_conflict[0] != "Seller":
-                return False, "PIN belongs to a non-seller account."
-            return False, "PIN is already in use by another seller account."
-
-        existing_name_matches = self._get_seller_name_matches(new_name)
-        if len(existing_name_matches) > 1:
-            return False, "Duplicate seller names exist. Resolve duplicates before updating."
-        existing_name_account = existing_name_matches[0] if existing_name_matches else None
-        if existing_name_account and existing_name_account["pin"] != current_pin:
-            return False, "Seller name already exists. Select that seller and use Update Seller."
-
-        current_name = str(current_account[1]).strip() if current_account[1] is not None else ""
-        if current_pin == new_pin and current_name == new_name:
-            return True, "Seller account is unchanged."
-
         try:
-            self.cursor.execute(
-                "UPDATE users SET pin=?, name=?, role='Seller' WHERE pin=? AND role='Seller'",
-                (new_pin, new_name, current_pin)
-            )
-            if self.cursor.rowcount != 1:
-                return False, "Seller account not found."
-            self.conn.commit()
+            with self._transaction() as conn:
+                current_account = conn.execute(
+                    "SELECT role, name FROM users WHERE pin=?",
+                    (current_pin,),
+                ).fetchone()
+                if not current_account:
+                    return False, "Seller account not found."
+                if str(current_account[0]) != "Seller":
+                    return False, "Only seller accounts can be updated."
+
+                pin_conflict = conn.execute(
+                    "SELECT role FROM users WHERE pin=?",
+                    (new_pin,),
+                ).fetchone()
+                if pin_conflict and new_pin != current_pin:
+                    if str(pin_conflict[0]) != "Seller":
+                        return False, "PIN belongs to a non-seller account."
+                    return False, "PIN is already in use by another seller account."
+
+                existing_name_matches = self._get_seller_name_matches_with_conn(conn, new_name)
+                if len(existing_name_matches) > 1:
+                    return False, "Duplicate seller names exist. Resolve duplicates before updating."
+                existing_name_account = existing_name_matches[0] if existing_name_matches else None
+                if existing_name_account and existing_name_account["pin"] != current_pin:
+                    return False, "Seller name already exists. Select that seller and use Update Seller."
+
+                current_name = str(current_account[1]).strip() if current_account[1] is not None else ""
+                if current_pin == new_pin and current_name == new_name:
+                    return True, "Seller account is unchanged."
+
+                result = conn.execute(
+                    "UPDATE users SET pin=?, name=?, role='Seller' WHERE pin=? AND role='Seller'",
+                    (new_pin, new_name, current_pin),
+                )
+                if result.rowcount != 1:
+                    return False, "Seller account not found."
+
             return True, "Seller account updated successfully."
         except sqlite3.IntegrityError:
             return False, "PIN is already in use by another account."
@@ -545,18 +1505,24 @@ class DatabaseManager:
         if not self._is_valid_pin(pin):
             return False, "PIN must be a 4-digit number."
 
-        self.cursor.execute("SELECT role FROM users WHERE pin=?", (pin,))
-        existing = self.cursor.fetchone()
-        if not existing:
-            return False, "Seller account not found."
-        if existing[0] != "Seller":
-            return False, "Only seller accounts can be deleted."
-
         try:
-            self.cursor.execute("DELETE FROM users WHERE pin=? AND role='Seller'", (pin,))
-            if self.cursor.rowcount != 1:
-                return False, "Seller account not found."
-            self.conn.commit()
+            with self._transaction() as conn:
+                existing = conn.execute(
+                    "SELECT role FROM users WHERE pin=?",
+                    (pin,),
+                ).fetchone()
+                if not existing:
+                    return False, "Seller account not found."
+                if str(existing[0]) != "Seller":
+                    return False, "Only seller accounts can be deleted."
+
+                result = conn.execute(
+                    "DELETE FROM users WHERE pin=? AND role='Seller'",
+                    (pin,),
+                )
+                if result.rowcount != 1:
+                    return False, "Seller account not found."
+
             return True, "Seller account deleted successfully."
         except sqlite3.Error as e:
             logger.warning("delete_seller_account failed: %s", e)
@@ -564,8 +1530,12 @@ class DatabaseManager:
 
     def verify_admin_pin(self, pin):
         pin = str(pin).strip()
-        self.cursor.execute("SELECT 1 FROM users WHERE pin=? AND role='Owner' LIMIT 1", (pin,))
-        return self.cursor.fetchone() is not None
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM users WHERE pin=? AND role='Owner' LIMIT 1",
+                (pin,),
+            ).fetchone()
+            return row is not None
 
     def change_admin_pin(self, current_pin, new_pin, confirm_pin=None):
         current_pin = str(current_pin).strip()
@@ -579,18 +1549,24 @@ class DatabaseManager:
         if confirm_pin is not None and new_pin != confirm_pin:
             return False, "New PIN and confirmation PIN do not match."
 
-        self.cursor.execute("SELECT role FROM users WHERE pin=?", (new_pin,))
-        conflict = self.cursor.fetchone()
-        if conflict and new_pin != current_pin:
-            return False, "PIN is already in use by another account."
-        if new_pin == current_pin:
-            return True, "Admin PIN is unchanged."
-
         try:
-            self.cursor.execute("UPDATE users SET pin=? WHERE pin=? AND role='Owner'", (new_pin, current_pin))
-            if self.cursor.rowcount != 1:
-                return False, "Admin account not found."
-            self.conn.commit()
+            with self._transaction() as conn:
+                conflict = conn.execute(
+                    "SELECT role FROM users WHERE pin=?",
+                    (new_pin,),
+                ).fetchone()
+                if conflict and new_pin != current_pin:
+                    return False, "PIN is already in use by another account."
+                if new_pin == current_pin:
+                    return True, "Admin PIN is unchanged."
+
+                result = conn.execute(
+                    "UPDATE users SET pin=? WHERE pin=? AND role='Owner'",
+                    (new_pin, current_pin),
+                )
+                if result.rowcount != 1:
+                    return False, "Admin account not found."
+
             return True, "Admin PIN updated successfully."
         except sqlite3.IntegrityError:
             return False, "PIN is already in use by another account."

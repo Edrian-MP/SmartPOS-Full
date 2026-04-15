@@ -174,7 +174,13 @@ class CameraSystem:
             for i, cap in enumerate(active_cameras):
                 ret, frame = cap.retrieve()
                 if ret:
-                    frame = cv2.resize(frame, (self.width, self.height))
+                    # Skip resize when the capture already matches target dimensions.
+                    if frame is None:
+                        blank = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+                        blank[:] = self.bg_color
+                        frame = blank
+                    elif frame.shape[1] != self.width or frame.shape[0] != self.height:
+                        frame = cv2.resize(frame, (self.width, self.height))
                     with self.lock:
                         self.frame_buffer[i] = frame
                     frames_list.append(frame)
@@ -231,14 +237,20 @@ class CameraSystem:
             
             time.sleep(0.067)  # ~15fps to match CAP_PROP_FPS setting
 
-    def get_ui_frame(self):
+    def get_ui_frame(self, copy_frame=True):
         with self.lock:
             if self.ui_frame is not None:
-                return self.ui_frame.copy()
+                if copy_frame:
+                    return self.ui_frame.copy()
+                return self.ui_frame
             # Return theme-colored blank frame if nothing ready
             blank = np.zeros((240, 320, 3), dtype=np.uint8)
             blank[:] = self.bg_color
             return blank
+
+    def get_camera_count(self):
+        with self.lock:
+            return min(self.max_cameras, len(self.frame_buffer))
 
     def get_raw_frame(self, index=0):
         with self.lock:

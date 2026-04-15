@@ -1,5 +1,4 @@
 import tkinter as tk
-from tkinter import ttk
 import logging
 import threading
 import config
@@ -215,49 +214,6 @@ class PriceInquiryWindow(tk.Toplevel):
                                       font=("Segoe UI", 11), bg="white", fg="#7f8c8d",
                                       wraplength=170, justify="center", height=2, anchor="center")
         self.lbl_ai_status.pack(pady=8)
-
-        tk.Frame(right_card, bg="#ecf0f1", height=2).pack(fill=tk.X, padx=14, pady=(4, 8))
-
-        tk.Label(right_card, text="INQUIRY LIST (NO SALE)", font=("Segoe UI", 10, "bold"),
-                 bg="white", fg="#7f8c8d").pack(anchor="w", padx=14)
-
-        list_frame = tk.Frame(right_card, bg="white")
-        list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(6, 6))
-
-        cols = ("Item", "Kg", "Total")
-        self.inquiry_tree = ttk.Treeview(list_frame, columns=cols, show="headings", height=6)
-        self.inquiry_tree.column("Item", width=120, anchor="w")
-        self.inquiry_tree.column("Kg", width=55, anchor="center")
-        self.inquiry_tree.column("Total", width=85, anchor="e")
-        for col in cols:
-            self.inquiry_tree.heading(col, text=col)
-
-        sb = ttk.Scrollbar(list_frame, orient="vertical", command=self.inquiry_tree.yview)
-        self.inquiry_tree.configure(yscrollcommand=sb.set)
-        self.inquiry_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-
-        btn_row = tk.Frame(right_card, bg="white")
-        btn_row.pack(fill=tk.X, padx=10, pady=(2, 4))
-        ttk.Button(btn_row, text="ADD ITEM", style="Primary.TButton", command=self.add_current_to_inquiry).pack(fill=tk.X)
-
-        btn_row2 = tk.Frame(right_card, bg="white")
-        btn_row2.pack(fill=tk.X, padx=10, pady=(0, 4))
-        ttk.Button(btn_row2, text="REMOVE SELECTED", style="Secondary.TButton", command=self.remove_selected_inquiry_item).pack(fill=tk.X)
-
-        btn_row3 = tk.Frame(right_card, bg="white")
-        btn_row3.pack(fill=tk.X, padx=10, pady=(0, 6))
-        ttk.Button(btn_row3, text="CLEAR LIST", style="Danger.TButton", command=self.clear_inquiry_list).pack(fill=tk.X)
-
-        self.lbl_inquiry_total = tk.Label(
-            right_card,
-            text="Running Total: ₱ 0.00",
-            font=("Segoe UI", 12, "bold"),
-            bg="white",
-            fg=config.ACCENT_COLOR,
-            anchor="w"
-        )
-        self.lbl_inquiry_total.pack(fill=tk.X, padx=14, pady=(0, 12))
 
     # ------------------------------------------------------------------
     def _get_manual_selection(self):
