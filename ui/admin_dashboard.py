@@ -5,6 +5,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import cv2
 import os
 import json
+import pickle
 import threading
 from urllib import error, request
 from urllib.parse import quote
@@ -733,10 +734,36 @@ class AdminDashboard:
                                          anchor="w", justify="left", wraplength=250, height=3)
         self.lbl_train_status.pack(fill=tk.X, padx=20, pady=(0, 10))
 
-        # Upload progress (shown only while folder training is running)
-        self.train_progress = ttk.Progressbar(ctrl_card, mode="indeterminate")
-        self.train_progress.pack(fill=tk.X, padx=20, pady=(0, 10))
-        self.train_progress.pack_forget()
+        # Training progress
+        progress_card = tk.Frame(ctrl_card, bg="white")
+        progress_card.pack(fill=tk.X, padx=20, pady=(0, 10))
+
+        self.train_progress = ttk.Progressbar(progress_card, mode="determinate", maximum=100)
+        self.train_progress.pack(fill=tk.X)
+
+        progress_info = tk.Frame(progress_card, bg="white")
+        progress_info.pack(fill=tk.X, pady=(4, 0))
+
+        self.lbl_train_operation = tk.Label(
+            progress_info,
+            text="Ready",
+            font=("Segoe UI", 9),
+            bg="white",
+            fg="#7f8c8d",
+            anchor="w",
+        )
+        self.lbl_train_operation.pack(side=tk.LEFT)
+
+        self.lbl_train_percent = tk.Label(
+            progress_info,
+            text="",
+            font=("Segoe UI", 9, "bold"),
+            bg="white",
+            fg=config.ACCENT_COLOR,
+            anchor="e",
+        )
+        self.lbl_train_percent.pack(side=tk.RIGHT)
+        self.lbl_train_percent.pack_forget()
 
         # Dynamic training action button (capture or upload)
         self.btn_train_action = ttk.Button(ctrl_card, text="📷  CAPTURE DATASET IMAGE",
@@ -805,16 +832,174 @@ class AdminDashboard:
             self.ent_train_name.config(state=button_state)
 
         if busy:
-            if not self.train_progress.winfo_ismapped():
-                self.train_progress.pack(fill=tk.X, padx=20, pady=(0, 10))
-            self.train_progress.start(12)
             if status_text:
                 self.lbl_train_status.config(text=f"● {status_text}", foreground=config.ACCENT_COLOR)
         else:
-            self.train_progress.stop()
-            if self.train_progress.winfo_ismapped():
-                self.train_progress.pack_forget()
             self._apply_training_mode_button_text()
+
+    def _set_training_status(self, text, color=None):
+        if not hasattr(self, "lbl_train_status") or not self.lbl_train_status.winfo_exists():
+            return
+
+        status_color = color or config.SUCCESS_COLOR
+        self.lbl_train_status.config(text=f"● {text}", foreground=status_color)
+        try:
+            self.root.update_idletasks()
+        except Exception:
+            pass
+
+    def _set_training_progress(self, operation_text, completed=None, total=None, indeterminate=False):
+        if not hasattr(self, "train_progress") or not self.train_progress.winfo_exists():
+            return
+
+        if hasattr(self, "lbl_train_operation") and self.lbl_train_operation.winfo_exists():
+            self.lbl_train_operation.config(text=str(operation_text or ""))
+
+        if indeterminate:
+            self.train_progress.stop()
+            self.train_progress.config(mode="indeterminate")
+            self.train_progress.start(12)
+            if hasattr(self, "lbl_train_percent") and self.lbl_train_percent.winfo_exists():
+                self.lbl_train_percent.pack_forget()
+            return
+
+        total_value = max(1, int(total or 1))
+        current_value = max(0, min(int(completed or 0), total_value))
+        self.train_progress.stop()
+        self.train_progress.config(mode="determinate", maximum=total_value)
+        self.train_progress.config(value=current_value)
+
+        if hasattr(self, "lbl_train_percent") and self.lbl_train_percent.winfo_exists():
+            if total and total > 0:
+                percent = int((current_value / float(total_value)) * 100)
+                self.lbl_train_percent.config(text=f"{percent}%")
+                if not self.lbl_train_percent.winfo_ismapped():
+                    self.lbl_train_percent.pack(side=tk.RIGHT)
+            else:
+                self.lbl_train_percent.config(text="")
+                if self.lbl_train_percent.winfo_ismapped():
+                    self.lbl_train_percent.pack_forget()
+
+    def _save_training_model(self):
+        parent_dir = os.path.dirname(self.ai.profiles_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        with open(self.ai.profiles_path, "wb") as profile_file:
+            pickle.dump(self.ai.database, profile_file)
+
+        if hasattr(self.ai, "runtime_status") and isinstance(self.ai.runtime_status, dict):
+            self.ai.runtime_status["profiles_path_exists"] = os.path.exists(self.ai.profiles_path)
+            self.ai.runtime_status["profiles_loaded"] = len(self.ai.database.get("labels", []))
+            self.ai.runtime_status["profiles_error"] = None
+
+    def _run_training_job(self, label, frames=None, image_paths=None):
+        product_label = str(label or "").strip()
+        if not product_label:
+            raise ValueError("Product label is required.")
+
+        source_frames = []
+        source_paths = []
+        if image_paths is not None:
+            source_paths = [path for path in image_paths if isinstance(path, str) and path.strip()]
+        elif frames is not None:
+            source_frames = [frame for frame in frames if frame is not None]
+        else:
+            raise ValueError("No training images provided.")
+
+        if image_paths is not None and not source_paths:
+            raise ValueError("No valid image paths provided.")
+        if frames is not None and not source_frames:
+            raise ValueError("No valid frames available for training.")
+
+        original_features = list(self.ai.database.get("features", []))
+        original_labels = list(self.ai.database.get("labels", []))
+        new_features = []
+        new_labels = []
+
+        try:
+            self.root.after(0, lambda: self._set_training_status("Preparing...", config.ACCENT_COLOR))
+
+            if source_paths:
+                loaded_frames = []
+                total_paths = len(source_paths)
+                self.root.after(0, lambda: self._set_training_progress("Loading Images...", 0, total_paths))
+
+                for index, image_path in enumerate(source_paths, start=1):
+                    frame = cv2.imread(image_path)
+                    if frame is not None:
+                        loaded_frames.append(frame)
+                    self.root.after(
+                        0,
+                        lambda current=index, total=total_paths: self._set_training_progress(
+                            "Loading Images...",
+                            current,
+                            total,
+                        ),
+                    )
+
+                if not loaded_frames:
+                    raise ValueError("No supported images could be loaded.")
+
+                self.root.after(0, lambda: self._set_training_status("Extracting Features...", config.ACCENT_COLOR))
+                total_frames = len(loaded_frames)
+                for index, frame in enumerate(loaded_frames, start=1):
+                    feature_vector = self.ai._extract_features(frame)
+                    if feature_vector is not None:
+                        new_features.append(feature_vector)
+                        new_labels.append(product_label)
+                    self.root.after(
+                        0,
+                        lambda current=index, total=total_frames: self._set_training_progress(
+                            "Extracting Features...",
+                            current,
+                            total_frames,
+                        ),
+                    )
+            else:
+                total_frames = len(source_frames)
+                self.root.after(0, lambda: self._set_training_progress("Extracting Features...", 0, total_frames))
+                self.root.after(0, lambda: self._set_training_status("Extracting Features...", config.ACCENT_COLOR))
+
+                for index, frame in enumerate(source_frames, start=1):
+                    feature_vector = self.ai._extract_features(frame)
+                    if feature_vector is not None:
+                        new_features.append(feature_vector)
+                        new_labels.append(product_label)
+                    self.root.after(
+                        0,
+                        lambda current=index, total=total_frames: self._set_training_progress(
+                            "Extracting Features...",
+                            current,
+                            total_frames,
+                        ),
+                    )
+
+            if not new_features:
+                raise ValueError("No valid frames could be processed for training.")
+
+            self.ai.database["features"] = original_features + new_features
+            self.ai.database["labels"] = original_labels + new_labels
+
+            self.root.after(0, lambda: self._set_training_status("Training Model...", config.ACCENT_COLOR))
+            self.root.after(0, lambda: self._set_training_progress("Training Model...", indeterminate=True))
+            self.ai._train_knn()
+
+            self.root.after(0, lambda: self._set_training_status("Saving Model...", config.ACCENT_COLOR))
+            self.root.after(0, lambda: self._set_training_progress("Saving Model...", indeterminate=True))
+            self._save_training_model()
+
+            self.root.after(0, lambda: self._set_training_progress("", completed=total_frames, total=total_frames))
+            return True, None
+        except Exception as e:
+            self.ai.database["features"] = original_features
+            self.ai.database["labels"] = original_labels
+            try:
+                self.ai._train_knn()
+            except Exception:
+                pass
+            logger.warning("Training job failed: %s", e)
+            return False, str(e)
 
     def _get_ai_runtime_status(self):
         if hasattr(self.ai, "get_runtime_status") and callable(self.ai.get_runtime_status):
@@ -885,39 +1070,25 @@ class AdminDashboard:
             self.lbl_train_status.config(text="● No supported images found in selected folder.", foreground=config.DANGER_COLOR)
             return
 
-        self._set_training_busy(True, f"Uploading {len(image_paths)} images…")
+        self._set_training_busy(True, "Preparing...")
+        self._set_training_status("Preparing...", config.ACCENT_COLOR)
 
         def _upload_worker():
-            upload_result = None
-            upload_error = None
-            try:
-                upload_result = self.ai.capture_training_data_from_paths(label, image_paths)
-            except Exception as e:
-                upload_error = str(e)
-                logger.warning("Training folder upload error: %s", e)
-            self.root.after(0, lambda: self._finish_upload_training(upload_result, upload_error))
+            ok, message = self._run_training_job(label, image_paths=image_paths)
+            self.root.after(0, lambda: self._finish_upload_training(ok, message))
 
         threading.Thread(target=_upload_worker, daemon=True).start()
 
-    def _finish_upload_training(self, upload_result, upload_error):
+    def _finish_upload_training(self, ok, message):
         self._set_training_busy(False)
 
-        if upload_error:
-            self.lbl_train_status.config(text=f"● Error: {upload_error}", foreground=config.DANGER_COLOR)
+        if not ok:
+            self._set_training_status("Training failed.", config.DANGER_COLOR)
             return
 
-        upload_result = upload_result or {}
-        saved_count = int(upload_result.get("saved_count", 0))
-        status_text = upload_result.get("message", "Folder upload completed.")
-
-        if saved_count > 0:
-            self._train_count += 1
-            self.lbl_train_count.config(text=str(self._train_count))
-            status_color = config.SUCCESS_COLOR
-        else:
-            status_color = config.DANGER_COLOR
-
-        self.lbl_train_status.config(text=f"● {status_text}", foreground=status_color)
+        self._train_count += 1
+        self.lbl_train_count.config(text=str(self._train_count))
+        self._set_training_status("Training completed successfully.", config.SUCCESS_COLOR)
 
     def capture_images(self):
         label = self.ent_train_name.get().strip()
@@ -940,16 +1111,25 @@ class AdminDashboard:
             self.lbl_train_status.config(text="● No camera frame available.", foreground=config.DANGER_COLOR)
             return
 
-        try:
-            # We now use the persistent self.ai instance instead of initializing a new one
-            saved_status = self.ai.capture_training_data(label, frames)
-            
-            self._train_count += 1
-            self.lbl_train_count.config(text=str(self._train_count))
-            self.lbl_train_status.config(text=f"● {saved_status}", foreground=config.SUCCESS_COLOR)
-        except Exception as e:
-            logger.warning("Training capture error: %s", e)
-            self.lbl_train_status.config(text=f"● Error: {str(e)}", foreground=config.DANGER_COLOR)
+        self._set_training_busy(True, "Preparing...")
+        self._set_training_status("Preparing...", config.ACCENT_COLOR)
+
+        def _capture_worker():
+            ok, message = self._run_training_job(label, frames=frames)
+            self.root.after(0, lambda: self._finish_capture_training(ok, message))
+
+        threading.Thread(target=_capture_worker, daemon=True).start()
+
+    def _finish_capture_training(self, ok, message):
+        self._set_training_busy(False)
+
+        if not ok:
+            self._set_training_status("Training failed.", config.DANGER_COLOR)
+            return
+
+        self._train_count += 1
+        self.lbl_train_count.config(text=str(self._train_count))
+        self._set_training_status("Training completed successfully.", config.SUCCESS_COLOR)
 
     def build_history_tab(self):
         panel = ttk.Frame(self.tab_history, style="Card.TFrame")

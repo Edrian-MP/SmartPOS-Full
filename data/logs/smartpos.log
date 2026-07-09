@@ -934,3 +934,36 @@
 2026-06-08 14:05:52,926 level=INFO module=modules.ai_engine message=Imported and saved 68 recognition profiles for: Apple (skipped 0)
 2026-06-08 14:12:51,057 level=INFO module=modules.checkout_service message=Print retry worker stopped
 2026-06-08 14:12:51,620 level=INFO module=modules.cloud_sync message=Cloud sync worker stopped.
+2026-07-09 13:30:58,579 level=INFO module=__main__ message=Started local cloud receiver on 127.0.0.1:8080
+2026-07-09 13:30:58,580 level=INFO module=modules.cloud_sync message=Cloud sync worker started endpoint=http://127.0.0.1:8080/sync
+2026-07-09 13:30:58,605 level=INFO module=drivers.camera_driver message=Using stable /dev/v4l/by-id discovery order: [0, 4, 2]
+2026-07-09 13:30:59,591 level=INFO module=drivers.camera_driver message=Found Camera at Port 0
+2026-07-09 13:31:00,538 level=INFO module=drivers.camera_driver message=Found Camera at Port 4
+2026-07-09 13:31:01,465 level=INFO module=drivers.camera_driver message=Found Camera at Port 2
+2026-07-09 13:31:01,465 level=INFO module=drivers.camera_driver message=Applied fixed camera port order: [4, 0, 2]
+2026-07-09 13:31:03,146 level=INFO module=modules.ai_engine message=Successfully loaded Keras MobileNetV2 feature extractor from imagenet-online.
+2026-07-09 13:31:03,186 level=INFO module=modules.ai_engine message=AI engine ready (extractor=imagenet-online, profiles=769, knn_trained=True)
+2026-07-09 13:31:05,201 level=INFO module=modules.checkout_service message=Print retry worker started interval=15s
+2026-07-09 13:31:05,203 level=INFO module=__main__ message=Startup health checks passed.
+2026-07-09 13:31:05,205 level=INFO module=__main__ message=Startup cloud sync replay: Synced 0 record(s).
+2026-07-09 13:32:28,752 level=INFO module=modules.ai_engine message=Imported and saved 69 recognition profiles for: Orange (skipped 0)
+2026-07-09 13:36:17,020 level=WARNING module=drivers.printer_driver message=Printer hardware error: [Errno 2] No such file or directory: '/dev/usb/lp0'
+2026-07-09 13:36:17,047 level=WARNING module=modules.checkout_service message=Receipt print failed tx_id=20260709053616971191 retry_count=1 permanent=False error=Printer write failed
+2026-07-09 13:36:19,950 level=INFO module=modules.cloud_sync message=Cloud sync success queue_id=359 sync_event_id=bce27b44b03349ceab4269713032610c tx_id=20260709053616971191 status=200
+2026-07-09 13:36:35,401 level=INFO module=drivers.printer_driver message=Printer write success bytes=541 port=/dev/usb/lp0
+2026-07-09 13:36:35,432 level=INFO module=modules.checkout_service message=Receipt printed tx_id=20260709053616971191
+2026-07-09 13:36:35,433 level=INFO module=modules.checkout_service message=Print replay cycle done printed=1 failed=0
+2026-07-09 13:38:42,469 level=INFO module=modules.checkout_service message=Print retry worker stopped
+2026-07-09 13:38:43,010 level=INFO module=modules.cloud_sync message=Cloud sync worker stopped.
+2026-07-09 13:55:41,905 level=INFO module=__main__ message=Started local cloud receiver on 127.0.0.1:8080
+2026-07-09 13:55:41,906 level=INFO module=modules.cloud_sync message=Cloud sync worker started endpoint=http://127.0.0.1:8080/sync
+2026-07-09 13:55:41,909 level=INFO module=drivers.camera_driver message=Using stable /dev/v4l/by-id discovery order: [0, 4, 2]
+2026-07-09 13:55:42,798 level=INFO module=drivers.camera_driver message=Found Camera at Port 0
+2026-07-09 13:55:43,734 level=INFO module=drivers.camera_driver message=Found Camera at Port 4
+2026-07-09 13:55:44,671 level=INFO module=drivers.camera_driver message=Found Camera at Port 2
+2026-07-09 13:55:44,671 level=INFO module=drivers.camera_driver message=Applied fixed camera port order: [4, 0, 2]
+2026-07-09 13:55:46,016 level=INFO module=modules.ai_engine message=Successfully loaded Keras MobileNetV2 feature extractor from imagenet-online.
+2026-07-09 13:55:46,050 level=INFO module=modules.ai_engine message=AI engine ready (extractor=imagenet-online, profiles=838, knn_trained=True)
+2026-07-09 13:55:48,065 level=INFO module=modules.checkout_service message=Print retry worker started interval=15s
+2026-07-09 13:55:48,066 level=INFO module=__main__ message=Startup health checks passed.
+2026-07-09 13:55:48,067 level=INFO module=__main__ message=Startup cloud sync replay: Synced 0 record(s).

@@ -124,6 +124,8 @@ class SellerPOS:
         self._ai_metrics_lock = threading.Lock()
         self._ai_metrics_file = None
         self._cart_undo_stack = deque(maxlen=20)
+        self._recognition_busy = False
+        self.recognition_progress = None
         
         # Reuse app-level AI engine to avoid repeated model loads.
         self.ai = ai_engine
@@ -280,6 +282,9 @@ class SellerPOS:
             anchor="w", justify="left", wraplength=310, height=2
         )
         self.lbl_sel_status.pack(anchor="w", fill=tk.X)
+        self.recognition_progress = ttk.Progressbar(self.sel_frame, mode="indeterminate")
+        self.recognition_progress.pack(fill=tk.X, pady=(2, 0))
+        self.recognition_progress.pack_forget()
         self.lbl_selected = tk.Label(
             self.sel_frame, text="None",
             font=("Segoe UI", 18, "bold"), fg=config.ACCENT_COLOR, bg="#f8f9fa",
@@ -799,6 +804,30 @@ class SellerPOS:
         if self._mode == "AUTO":
             self._apply_mode_ui()
 
+    def _set_recognition_status(self, status_text, busy=False, color="#7f8c8d"):
+        self._recognition_busy = bool(busy)
+
+        if self._mode != "AUTO":
+            if hasattr(self, "recognition_progress") and self.recognition_progress is not None and self.recognition_progress.winfo_exists():
+                self.recognition_progress.stop()
+                if self.recognition_progress.winfo_ismapped():
+                    self.recognition_progress.pack_forget()
+            return
+
+        self._set_auto_status(status_text, color)
+
+        if not hasattr(self, "recognition_progress") or self.recognition_progress is None or not self.recognition_progress.winfo_exists():
+            return
+
+        if busy:
+            if not self.recognition_progress.winfo_ismapped():
+                self.recognition_progress.pack(fill=tk.X, pady=(2, 0))
+            self.recognition_progress.start(12)
+        else:
+            self.recognition_progress.stop()
+            if self.recognition_progress.winfo_ismapped():
+                self.recognition_progress.pack_forget()
+
     def _apply_mode_ui(self):
         # SAFETY CHECK: Ensure the UI hasn't been destroyed before attempting to configure it
         if not hasattr(self, 'btn_mode') or not self.btn_mode.winfo_exists():
@@ -811,12 +840,20 @@ class SellerPOS:
             self.lbl_sel_status.config(text=status_text, fg=self._auto_status_color, bg="#f8f9fa")
             self.lbl_selected.config(bg="#f8f9fa")
             self.sel_frame.config(bg="#f8f9fa")
+            if not self._recognition_busy and hasattr(self, "recognition_progress") and self.recognition_progress is not None and self.recognition_progress.winfo_exists():
+                self.recognition_progress.stop()
+                if self.recognition_progress.winfo_ismapped():
+                    self.recognition_progress.pack_forget()
         else:
             self.btn_mode.config(text="✋ MANUAL MODE", bg="#e67e22")
             self.lbl_sel_header.config(text="✋ MANUAL — SELECTED ITEM", fg="#e67e22", bg="#fff8f0")
             self.lbl_sel_status.config(text="Manual selection active", fg="#e67e22", bg="#fff8f0")
             self.lbl_selected.config(bg="#fff8f0")
             self.sel_frame.config(bg="#fff8f0")
+            if hasattr(self, "recognition_progress") and self.recognition_progress is not None and self.recognition_progress.winfo_exists():
+                self.recognition_progress.stop()
+                if self.recognition_progress.winfo_ismapped():
+                    self.recognition_progress.pack_forget()
 
     def update_loop(self):
         if not self.running: return
@@ -856,7 +893,7 @@ class SellerPOS:
                         self.current_product = None
                         self.current_price = 0.0
                         self.lbl_selected.config(text="None")
-                        self._set_auto_status("Scanning / no product", "#7f8c8d")
+                        self._set_recognition_status("Ready", busy=False, color="#27ae60")
                         self._latest_ai_result['object_detections'] = []
                         self._latest_ai_result['per_frame_detections'] = []
                         self._latest_ai_result['per_frame_predictions'] = []
@@ -886,7 +923,7 @@ class SellerPOS:
                             self._last_ai_frame_shapes = [raw_frame.shape[:2] for raw_frame in ai_frames]
 
                             if not ai_frames:
-                                self._set_auto_status("Scanning", "#7f8c8d")
+                                self._set_recognition_status("Scanning Product...", busy=True, color="#7f8c8d")
                                 self._latest_ai_result['object_detections'] = []
                                 self._latest_ai_result['per_frame_detections'] = []
                                 self._latest_ai_result['per_frame_predictions'] = []
@@ -901,6 +938,8 @@ class SellerPOS:
                                     "selected_before": self.current_product,
                                     "recent_weight_transition": self._is_recent_weight_transition(),
                                 }
+
+                                self._set_recognition_status("Recognizing...", busy=True, color="#7f8c8d")
 
                                 def _run_ai(context=telemetry_context):
                                     ai_start = time.perf_counter()
@@ -974,6 +1013,9 @@ class SellerPOS:
             self._last_ai_inference_completed_at = time.time()
 
         self._log_ai_cycle_metrics(detailed_result, telemetry_context, action)
+        if self._mode == "AUTO":
+            self._set_recognition_status("Prediction finalized.", busy=False, color="#27ae60")
+            self.root.after(300, lambda: self._set_auto_status("Ready", "#27ae60"))
 
     def _process_ai_result(self, detailed_result):
         """Handles the AI prediction safely on the main thread."""
