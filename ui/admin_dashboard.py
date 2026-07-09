@@ -13,6 +13,7 @@ from PIL import Image, ImageTk
 import logging
 import config
 from ui.virtual_keyboard import VirtualKeyboard
+from tkcalendar import DateEntry
 
 logger = logging.getLogger(__name__)
 
@@ -1137,12 +1138,13 @@ class AdminDashboard:
         
         bar = ttk.Frame(panel, style="Card.TFrame")
         bar.pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(bar, text="Filter Range:", style="Body.TLabel").pack(side=tk.LEFT)
+        ttk.Label(bar, text="Start Date (YYYY-MM-DD):", style="Body.TLabel").pack(side=tk.LEFT, padx=(5, 2))
+        self.start_date_var = tk.StringVar()
+        DateEntry(bar, textvariable=self.start_date_var, width=12, font=("Segoe UI", 11), date_pattern='y-mm-dd').pack(side=tk.LEFT, padx=(0, 10))
         
-        self.filter_var = tk.StringVar(value="All Time")
-        cb = ttk.Combobox(bar, textvariable=self.filter_var, values=("Last 7 Days", "Last 30 Days", "All Time"), state="readonly", font=("Segoe UI", 11))
-        cb.pack(side=tk.LEFT, padx=10)
-        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_history())
+        ttk.Label(bar, text="End Date (YYYY-MM-DD):", style="Body.TLabel").pack(side=tk.LEFT, padx=(5, 2))
+        self.end_date_var = tk.StringVar()
+        DateEntry(bar, textvariable=self.end_date_var, width=12, font=("Segoe UI", 11), date_pattern='y-mm-dd').pack(side=tk.LEFT, padx=(0, 10))
         
         ttk.Button(bar, text="REFRESH DATA", style="Secondary.TButton", command=self.refresh_history).pack(side=tk.RIGHT)
         
@@ -1174,8 +1176,9 @@ class AdminDashboard:
     def refresh_history(self):
         for i in self.hist_tree.get_children():
             self.hist_tree.delete(i)
-        days = 7 if "7" in self.filter_var.get() else 30 if "30" in self.filter_var.get() else None
-        data = self.db.get_history_grouped(days)
+        start_date = self.start_date_var.get().strip() or None
+        end_date = self.end_date_var.get().strip() or None
+        data = self.db.get_history_grouped(start_date=start_date, end_date=end_date)
         if not data:
             return
 

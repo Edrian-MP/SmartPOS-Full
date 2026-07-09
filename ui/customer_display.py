@@ -1,4 +1,5 @@
 import tkinter as tk
+from tkinter import ttk
 import datetime
 from PIL import Image, ImageTk
 import os
@@ -31,6 +32,8 @@ class CustomerDisplay(tk.Toplevel):
         self._inquiry_place = None
         self._inquiry_text_wrap = 220
         self._last_cart_signature = None
+        self._cart_item_widgets = []
+        self._cart_visible_item_limit = 4
 
         self.setup_ui(w, h)
         # Start in idle mode — selling UI is hidden until a seller logs in
@@ -86,37 +89,7 @@ class CustomerDisplay(tk.Toplevel):
             bd=0,
             relief="flat"
         )
-        totals_card.pack(fill=tk.X)
-
-        tk.Label(
-            totals_card,
-            text="Total Due",
-            font=("Segoe UI", 14, "bold"),
-            fg="#dce6ee",
-            bg=card_bg
-        ).pack(anchor="w")
-        self.lbl_total = tk.Label(
-            totals_card,
-            text="₱ 0.00",
-            font=("Segoe UI", 44, "bold"),
-            fg="#2ecc71",
-            bg=card_bg
-        )
-        self.lbl_total.pack(anchor="w", pady=(4, 10))
-
-        # Est Total (Hidden by default)
-        self.est_frame = tk.Frame(
-            totals_card,
-            bg=card_inner_bg,
-            padx=10,
-            pady=8,
-            highlightbackground=card_border,
-            highlightthickness=1
-        )
-        self.lbl_est_label = tk.Label(self.est_frame, text="With Item:", font=("Segoe UI", 13), fg="#c4d0da", bg=card_inner_bg)
-        self.lbl_est_label.pack()
-        self.lbl_est_total = tk.Label(self.est_frame, text="₱ 0.00", font=("Segoe UI", 28, "bold"), fg="#ecf0f1", bg=card_inner_bg)
-        self.lbl_est_total.pack()
+        totals_card.pack(fill=tk.X, side=tk.BOTTOM, pady=(12, 0))
 
         tk.Label(
             r_container,
@@ -149,29 +122,52 @@ class CustomerDisplay(tk.Toplevel):
             relief="flat"
         )
         cart_list_area.pack(fill=tk.BOTH, expand=True)
+        self.cart_list_area = cart_list_area
 
         tk.Label(
             cart_list_area,
-            text=self._format_cart_header(),
+            text="Items added",
             font=("Consolas", 12, "bold"),
             fg="#b8c6d2",
             bg=list_bg
         ).pack(anchor="w")
 
-        self.cart_listbox = tk.Listbox(
-            cart_list_area,
-            font=("Consolas", 12),
-            bg=list_bg,
-            fg="#ecf0f1",
-            bd=0,
-            highlightthickness=0,
-            relief="flat",
-            activestyle="none",
-            selectbackground=list_bg,
-            selectforeground="#ecf0f1"
+        self.cart_items_frame = tk.Frame(cart_list_area, bg=list_bg)
+        self.cart_items_frame.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+        self.cart_items_frame.pack_propagate(False)
+
+        tk.Label(
+            totals_card,
+            text="Total Due",
+            font=("Segoe UI", 14, "bold"),
+            fg="#dce6ee",
+            bg=card_bg
+        ).pack(anchor="w")
+        self.lbl_total = tk.Label(
+            totals_card,
+            text="₱ 0.00",
+            font=("Segoe UI", 44, "bold"),
+            fg="#2ecc71",
+            bg=card_bg
         )
-        self.cart_listbox.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
-        self._render_cart_lines([])
+        self.lbl_total.pack(anchor="w", pady=(4, 10))
+
+        # Est Total (Hidden by default)
+        self.est_frame = tk.Frame(
+            totals_card,
+            bg=card_inner_bg,
+            padx=10,
+            pady=8,
+            highlightbackground=card_border,
+            highlightthickness=1
+        )
+        self.lbl_est_label = tk.Label(self.est_frame, text="With Item:", font=("Segoe UI", 13), fg="#c4d0da", bg=card_inner_bg)
+        self.lbl_est_label.pack()
+        self.lbl_est_total = tk.Label(self.est_frame, text="₱ 0.00", font=("Segoe UI", 28, "bold"), fg="#ecf0f1", bg=card_inner_bg)
+        self.lbl_est_total.pack()
+        totals_card.update_idletasks()
+        totals_card.config(height=totals_card.winfo_reqheight())
+        totals_card.pack_propagate(False)
 
         self.inquiry_overlay = tk.Frame(
             self,
@@ -364,44 +360,173 @@ class CustomerDisplay(tk.Toplevel):
             self._clock_job = None
 
     def _format_cart_header(self):
-        return (
-            f"{'Item':<{self.CART_ITEM_COL_WIDTH}} "
-            f"{'Kg':>{self.CART_WEIGHT_COL_WIDTH}} "
-            f"{'Subtotal':>{self.CART_SUBTOTAL_COL_WIDTH}}"
-        )
+        return "Items added"
 
-    def _format_cart_row(self, name, weight, subtotal):
-        short_name = name[:self.CART_ITEM_COL_WIDTH]
-        subtotal_text = f"₱{subtotal:.2f}"
-        return (
-            f"{short_name:<{self.CART_ITEM_COL_WIDTH}} "
-            f"{weight:>{self.CART_WEIGHT_COL_WIDTH}.2f} "
-            f"{subtotal_text:>{self.CART_SUBTOTAL_COL_WIDTH}}"
-        )
+    def _get_cart_unit_price(self, item, subtotal=0.0, weight=0.0):
+        for key in ("price_per_kg", "unit_price", "selling_price_per_kg", "price"):
+            if key not in item:
+                continue
+            value = item.get(key)
+            if value is None:
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+
+        try:
+            if weight:
+                return float(subtotal) / float(weight)
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
+        return 0.0
+
+    def _format_cart_row(self, name, weight, subtotal, item=None):
+        source_item = item if isinstance(item, dict) else {}
+        price_per_kg = self._get_cart_unit_price(source_item, subtotal=subtotal, weight=weight)
+
+        return {
+            "name": str(name or ""),
+            "weight": float(weight or 0.0),
+            "price_per_kg": float(price_per_kg or 0.0),
+            "subtotal": float(subtotal or 0.0),
+        }
 
     def _render_cart_lines(self, cart_items):
-        self.cart_listbox.delete(0, tk.END)
-        if not cart_items:
-            self.cart_listbox.insert(tk.END, "No items yet")
-            self.cart_listbox.itemconfig(0, fg="#95a5a6")
-            return
+        if hasattr(self, "cart_items_frame"):
+            for child in self.cart_items_frame.winfo_children():
+                child.destroy()
 
+        self._cart_item_widgets = []
+        normalized_items = []
         for item in cart_items:
             if not isinstance(item, dict):
                 continue
-            name = str(item.get("name") or "")
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
             try:
                 weight = float(item.get("weight") or 0.0)
                 subtotal = float(item.get("total") or 0.0)
             except (TypeError, ValueError):
                 continue
+            normalized_items.append(self._format_cart_row(name, weight, subtotal, item=item))
 
-            line = self._format_cart_row(name, weight, subtotal)
-            self.cart_listbox.insert(tk.END, line)
+        if not normalized_items:
+            empty_label = tk.Label(
+                self.cart_items_frame,
+                text="No items yet",
+                font=("Consolas", 12),
+                fg="#95a5a6",
+                bg="#243847",
+                anchor="w",
+                justify="left",
+            )
+            empty_label.pack(anchor="w", fill=tk.X, pady=(6, 0))
+            self._cart_item_widgets.append(empty_label)
+            return
 
-        if self.cart_listbox.size() == 0:
-            self.cart_listbox.insert(tk.END, "No items yet")
-            self.cart_listbox.itemconfig(0, fg="#95a5a6")
+        self.cart_items_frame.update_idletasks()
+        available_height = self.cart_items_frame.winfo_height()
+
+        items_to_render = []
+        current_height = 0
+
+        for index, item in enumerate(reversed(normalized_items)):
+            row = tk.Frame(self.cart_items_frame, bg="#243847")
+            
+            name_label = tk.Label(
+                row,
+                text=item["name"],
+                font=("Segoe UI", 12, "bold"),
+                fg="#f1c40f",
+                bg="#243847",
+                anchor="w",
+                justify="left",
+                wraplength=240,
+            )
+            name_label.pack(anchor="w", fill=tk.X)
+            
+            detail_text = f"{item['weight']:.2f} kg × ₱{item['price_per_kg']:.2f}/kg"
+            detail_label = tk.Label(
+                row,
+                text=detail_text,
+                font=("Segoe UI", 10),
+                fg="#bdc3c7",
+                bg="#243847",
+                anchor="w",
+                justify="left",
+            )
+            detail_label.pack(anchor="w", fill=tk.X)
+            
+            subtotal_label = tk.Label(
+                row,
+                text=f"Subtotal: ₱{item['subtotal']:.2f}",
+                font=("Segoe UI", 11, "bold"),
+                fg="#2ecc71",
+                bg="#243847",
+                anchor="w",
+                justify="left",
+            )
+            subtotal_label.pack(anchor="w", fill=tk.X, pady=(1, 0))
+            
+            row.update_idletasks()
+            row_h = row.winfo_reqheight() + 8
+            row.destroy()
+            
+            sep_h = 9 if items_to_render else 0
+            
+            if current_height + row_h + sep_h <= available_height:
+                current_height += row_h + sep_h
+                items_to_render.insert(0, item)
+            else:
+                break
+
+        for index, item in enumerate(items_to_render):
+            row = tk.Frame(self.cart_items_frame, bg="#243847")
+            row.pack(fill=tk.X, anchor="w", pady=(0, 8))
+
+            name_label = tk.Label(
+                row,
+                text=item["name"],
+                font=("Segoe UI", 12, "bold"),
+                fg="#f1c40f",
+                bg="#243847",
+                anchor="w",
+                justify="left",
+                wraplength=240,
+            )
+            name_label.pack(anchor="w", fill=tk.X)
+
+            detail_text = f"{item['weight']:.2f} kg × ₱{item['price_per_kg']:.2f}/kg"
+            detail_label = tk.Label(
+                row,
+                text=detail_text,
+                font=("Segoe UI", 10),
+                fg="#bdc3c7",
+                bg="#243847",
+                anchor="w",
+                justify="left",
+            )
+            detail_label.pack(anchor="w", fill=tk.X)
+
+            subtotal_label = tk.Label(
+                row,
+                text=f"Subtotal: ₱{item['subtotal']:.2f}",
+                font=("Segoe UI", 11, "bold"),
+                fg="#2ecc71",
+                bg="#243847",
+                anchor="w",
+                justify="left",
+            )
+            subtotal_label.pack(anchor="w", fill=tk.X, pady=(1, 0))
+
+            if index < len(items_to_render) - 1:
+                separator = tk.Frame(self.cart_items_frame, bg="#4a657d", height=1)
+                separator.pack(fill=tk.X, pady=(0, 8))
+                self._cart_item_widgets.append(separator)
+
+            self._cart_item_widgets.extend([row, name_label, detail_label, subtotal_label])
 
     def _build_cart_signature(self, cart_items):
         signature = []
@@ -417,7 +542,8 @@ class CustomerDisplay(tk.Toplevel):
                 subtotal = round(float(item.get("total") or 0.0), 2)
             except (TypeError, ValueError):
                 subtotal = 0.0
-            signature.append((name, weight, subtotal))
+            unit_price = round(self._get_cart_unit_price(item, subtotal=subtotal, weight=weight), 2)
+            signature.append((name, weight, subtotal, unit_price))
         return tuple(signature)
 
     def update_view(self, item_name, weight, cart_total, price_per_kg=0.0, cart_items=None):

@@ -1323,7 +1323,7 @@ class DatabaseManager:
             ).fetchall()
             return rows
 
-    def get_history_grouped(self, days_filter=None):
+    def get_history_grouped(self, start_date=None, end_date=None):
         query = (
             "SELECT "
             "MIN(timestamp), "
@@ -1337,9 +1337,17 @@ class DatabaseManager:
         )
 
         params = []
-        if days_filter:
-            query += " WHERE timestamp >= date('now', ?)"
-            params.append(f"-{int(days_filter)} days")
+        where_clauses = []
+        
+        if start_date:
+            where_clauses.append("date(timestamp) >= date(?)")
+            params.append(start_date)
+        if end_date:
+            where_clauses.append("date(timestamp) <= date(?)")
+            params.append(end_date)
+            
+        if where_clauses:
+            query += " WHERE " + " AND ".join(where_clauses)
 
         query += " GROUP BY transaction_id ORDER BY MIN(timestamp) DESC"
 
