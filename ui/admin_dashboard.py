@@ -234,7 +234,7 @@ class AdminDashboard:
         self.notebook.add(self.tab_train, text="  Training  ")
         self.tab_history = ttk.Frame(self.notebook, style="Card.TFrame", padding=20)
         self.notebook.add(self.tab_history, text="  History  ")
-        self.tab_report = ttk.Frame(self.notebook, style="Card.TFrame", padding=20)
+        self.tab_report = ttk.Frame(self.notebook, style="Main.TFrame", padding=20)
         self.notebook.add(self.tab_report, text="  Reports  ")
         self.tab_settings = ttk.Frame(self.notebook, style="Card.TFrame", padding=20)
         self.notebook.add(self.tab_settings, text="  Settings  ")
@@ -1192,18 +1192,19 @@ class AdminDashboard:
         panel.pack(fill=tk.BOTH, expand=True)
         
         bar = ttk.Frame(panel, style="Card.TFrame")
-        bar.pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(bar, text="Start Date (YYYY-MM-DD):", style="Body.TLabel").pack(side=tk.LEFT, padx=(5, 2))
+        bar.pack(fill=tk.X, padx=0, pady=(0, 10))
+        
+        ttk.Label(bar, text="Start Date (YYYY-MM-DD):", style="Body.TLabel").pack(side=tk.LEFT, padx=(0, 5))
         self.start_date_var = tk.StringVar()
-        TouchDateEntry(bar, textvariable=self.start_date_var, width=12, font=("Segoe UI", 14), date_pattern='y-mm-dd').pack(side=tk.LEFT, padx=(0, 10), ipady=4)
+        TouchDateEntry(bar, textvariable=self.start_date_var, width=12, font=("Segoe UI", 14), date_pattern='y-mm-dd').pack(side=tk.LEFT, padx=(0, 15), ipady=4)
         
-        ttk.Label(bar, text="End Date (YYYY-MM-DD):", style="Body.TLabel").pack(side=tk.LEFT, padx=(5, 2))
+        ttk.Label(bar, text="End Date (YYYY-MM-DD):", style="Body.TLabel").pack(side=tk.LEFT, padx=(0, 5))
         self.end_date_var = tk.StringVar()
-        TouchDateEntry(bar, textvariable=self.end_date_var, width=12, font=("Segoe UI", 14), date_pattern='y-mm-dd').pack(side=tk.LEFT, padx=(0, 10), ipady=4)
+        TouchDateEntry(bar, textvariable=self.end_date_var, width=12, font=("Segoe UI", 14), date_pattern='y-mm-dd').pack(side=tk.LEFT, padx=(0, 15), ipady=4)
         
-        ttk.Button(bar, text="REFRESH DATA", style="Secondary.TButton", command=self.refresh_history).pack(side=tk.RIGHT)
-        ttk.Button(bar, text="EXPORT PDF", style="Secondary.TButton", command=self.export_history_pdf).pack(side=tk.RIGHT, padx=10)
-        ttk.Button(bar, text="VIEW RECEIPT", style="Primary.TButton", command=self.view_selected_receipt).pack(side=tk.RIGHT)
+        ttk.Button(bar, text="VIEW RECEIPT", style="Primary.TButton", command=self.view_selected_receipt).pack(side=tk.RIGHT, padx=(10, 0))
+        ttk.Button(bar, text="EXPORT PDF", style="Secondary.TButton", command=self.export_history_pdf).pack(side=tk.RIGHT, padx=(10, 0))
+        ttk.Button(bar, text="REFRESH DATA", style="Secondary.TButton", command=self.refresh_history).pack(side=tk.RIGHT, padx=(10, 0))
         
         cols = ("Time", "ID", "Items", "Total", "Seller", "Method")
         col_widths = {"Time": 160, "ID": 120, "Items": 60, "Total": 100, "Seller": 150, "Method": 100}
@@ -1366,7 +1367,7 @@ class AdminDashboard:
             self.show_custom_error(self.root, "Export Failed", f"Failed to generate PDF:\n{str(e)}")
 
     def build_reports_tab(self):
-        panel = ttk.Frame(self.tab_report, style="Card.TFrame")
+        panel = ttk.Frame(self.tab_report, style="Main.TFrame")
         panel.pack(fill=tk.BOTH, expand=True)
 
         reports_style = ttk.Style()
@@ -1399,7 +1400,7 @@ class AdminDashboard:
         )
 
         status_card = tk.Frame(panel, bg="#f8f9fa", highlightbackground="#dcdde1", highlightthickness=1)
-        status_card.pack(fill=tk.X, padx=10, pady=(0, 10))
+        status_card.pack(fill=tk.X, padx=0, pady=(0, 10))
 
         status_header = tk.Frame(status_card, bg="#f8f9fa")
         status_header.pack(fill=tk.X, padx=12, pady=(10, 6))
@@ -1413,50 +1414,44 @@ class AdminDashboard:
 
         action_buttons = tk.Frame(status_header, bg="#f8f9fa")
         action_buttons.pack(side=tk.RIGHT)
+        action_buttons.grid_columnconfigure((0, 1, 2, 3, 4, 5), weight=1, uniform="btn_group")
 
-        REPORT_BUTTON_WIDTH = 18
         ttk.Button(
             action_buttons,
             text="Refresh",
             style="ReportsSecondary.TButton",
-            width=REPORT_BUTTON_WIDTH,
             command=self.refresh_cloud_sync_status
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).grid(row=0, column=0, padx=4, sticky="ew")
         ttk.Button(
             action_buttons,
             text="Sync Now",
             style="ReportsPrimary.TButton",
-            width=REPORT_BUTTON_WIDTH,
             command=self.sync_cloud_now
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).grid(row=0, column=1, padx=4, sticky="ew")
         ttk.Button(
             action_buttons,
             text="Retry Failed",
             style="ReportsSecondary.TButton",
-            width=REPORT_BUTTON_WIDTH,
             command=self.retry_failed_sync_now
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).grid(row=0, column=2, padx=4, sticky="ew")
         ttk.Button(
             action_buttons,
             text="View Failed",
             style="ReportsSecondary.TButton",
-            width=REPORT_BUTTON_WIDTH,
             command=self.open_failed_sync_items_popup
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).grid(row=0, column=3, padx=4, sticky="ew")
         ttk.Button(
             action_buttons,
             text="Cloud Reports",
             style="ReportsPrimary.TButton",
-            width=REPORT_BUTTON_WIDTH,
             command=self.open_cloud_reports_popup
-        ).pack(side=tk.LEFT, padx=(0, 8))
+        ).grid(row=0, column=4, padx=4, sticky="ew")
         ttk.Button(
             action_buttons,
             text="Advanced",
             style="ReportsSecondary.TButton",
-            width=REPORT_BUTTON_WIDTH,
             command=self.open_sync_advanced_actions_popup
-        ).pack(side=tk.LEFT)
+        ).grid(row=0, column=5, padx=4, sticky="ew")
 
         self.lbl_sync_status = tk.Label(
             status_card,
@@ -1480,7 +1475,7 @@ class AdminDashboard:
 
         # --- TOP: Dual Charts (Volume + Frequency) ---
         charts_frame = tk.Frame(panel, bg="white")
-        charts_frame.pack(fill=tk.X, padx=10, pady=5)
+        charts_frame.pack(fill=tk.X, padx=0, pady=5)
 
         names = [x[0] for x in data]
         volumes = [x[1] for x in data]
@@ -1522,7 +1517,7 @@ class AdminDashboard:
                     clip_on=True
                 )
 
-        fig = Figure(figsize=(10, 4), dpi=90)
+        fig = Figure(figsize=(10, 3.2), dpi=90)
         fig.patch.set_facecolor('white')
 
         ax1 = fig.add_subplot(121)
@@ -1550,13 +1545,13 @@ class AdminDashboard:
         canvas.get_tk_widget().pack(fill=tk.X)
 
         # --- BOTTOM: Daily Sales Summary Table ---
-        ttk.Label(panel, text="Daily Sales Summary", style="SubHeader.TLabel").pack(anchor="w", padx=15, pady=(10, 2))
+        ttk.Label(panel, text="Daily Sales Summary", style="SubHeader.TLabel").pack(anchor="w", padx=0, pady=(10, 2))
 
         summary_frame = tk.Frame(panel, bg="white")
-        summary_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        summary_frame.pack(fill=tk.BOTH, expand=True, padx=0, pady=(0, 10))
 
         sum_cols = ("Date", "Transactions", "Total Revenue (₱)")
-        sum_tree = ttk.Treeview(summary_frame, columns=sum_cols, show="headings", height=5)
+        sum_tree = ttk.Treeview(summary_frame, columns=sum_cols, show="headings", height=8)
         for col in sum_cols:
             sum_tree.heading(col, text=col, anchor="center")
             sum_tree.column(col, anchor="center")
