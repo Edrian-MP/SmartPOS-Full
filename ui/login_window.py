@@ -1,13 +1,41 @@
+import datetime
+import math
 import tkinter as tk
 from tkinter import ttk
 import config
 
 class LoginWindow:
+    def _failed_attempt_message(self, failed_count):
+        if failed_count == 1:
+            return "Incorrect PIN. Attempts remaining: 2"
+        if failed_count == 2:
+            return "Incorrect PIN. Attempts remaining: 1"
+        if failed_count == config.PIN_LOCKOUT_THRESHOLD:
+            return f"Too many failed attempts. Account locked for {int(config.PIN_LOCKOUT_SECONDS)} seconds."
+        if failed_count == config.PIN_ADMIN_LOCK_THRESHOLD - 1:
+            return (
+                "Incorrect PIN. Warning: One more failed attempt may require administrator verification. "
+                "Attempts remaining: 1"
+            )
+        if failed_count >= config.PIN_ADMIN_LOCK_THRESHOLD:
+            return (
+                "Too many failed attempts. This account has been temporarily disabled. "
+                "Please contact the administrator."
+            )
+        return "Incorrect PIN."
+
+    def _lockout_active_message(self, lock_until):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        remaining_seconds = max(0, int(math.ceil((lock_until - now).total_seconds())))
+        minutes, seconds = divmod(remaining_seconds, 60)
+        return f"Account locked. Try again in {minutes:02d}:{seconds:02d}"
+
     def __init__(self, root, db, on_login_success, shutdown_callback=None):
         self.root = root
         self.db = db
         self.on_login_success = on_login_success
         self.shutdown_callback = shutdown_callback
+        self.global_lock_key = "GLOBAL"
         
         # Ensure background matches theme
         self.root.configure(bg="#f4f6f9")
@@ -92,7 +120,7 @@ class LoginWindow:
     def clear(self):
         self.entry.delete(0, tk.END)
 
-    def show_invalid_pin_popup(self):
+    def show_login_message(self, title, message, button_label="TRY AGAIN"):
         popup = tk.Toplevel(self.root)
         popup.overrideredirect(True)
         popup.transient(self.root)
@@ -110,23 +138,26 @@ class LoginWindow:
 
         header = tk.Frame(card, bg=config.DANGER_COLOR, pady=16)
         header.pack(fill=tk.X)
-        tk.Label(header, text="INVALID PIN", font=("Segoe UI", 16, "bold"),
-                 bg=config.DANGER_COLOR, fg="white").pack()
+        tk.Label(header, text=title, font=("Segoe UI", 16, "bold"),
+             bg=config.DANGER_COLOR, fg="white").pack()
 
         body = tk.Frame(card, bg="white")
         body.pack(fill=tk.BOTH, expand=True)
 
-        tk.Label(body, text="The PIN you entered is incorrect.",
-                 font=("Segoe UI", 12, "bold"),
-                 bg="white", fg=config.THEME_COLOR).pack(pady=(24, 6))
-        tk.Label(body, text="Please try again.",
-                 font=("Segoe UI", 11),
-                 bg="white", fg="#7f8c8d").pack()
+        tk.Label(
+            body,
+            text=message,
+            font=("Segoe UI", 12, "bold"),
+            bg="white",
+            fg=config.THEME_COLOR,
+            wraplength=360,
+            justify="center",
+        ).pack(pady=(24, 8))
 
         def close_popup(event=None):
             popup.destroy()
 
-        tk.Button(body, text="TRY AGAIN", font=("Segoe UI", 12, "bold"),
+        tk.Button(body, text=button_label, font=("Segoe UI", 12, "bold"),
                   bg=config.DANGER_COLOR, fg="white", relief="flat",
                   activebackground="#e74c3c", activeforeground="white",
                   padx=22, pady=8, command=close_popup).pack(pady=(20, 0))
@@ -138,12 +169,74 @@ class LoginWindow:
         popup.focus_force()
         self.root.wait_window(popup)
 
+    def show_invalid_pin_popup(self):
+        self.show_login_message("INVALID PIN", "The PIN you entered is incorrect.")
+
     def login(self):
         pin = self.pin_var.get()
-        user_info = self.db.get_user_by_pin(pin)
-        if user_info:
-            self.on_login_success(user_info)
-        else:
-            self.show_invalid_pin_popup()
+        pin_key = str(pin).strip() or "EMPTY"
+
+        global_lock = self.db.get_pin_lockout_state(self.global_lock_key)
+        if global_lock["admin_locked"]:
+            if self.db.verify_admin_pin(pin):
+                self.db.reset_all_pin_lockouts()
+                user_info = self.db.get_user_by_pin(pin)
+                if user_info:
+                    self.on_login_success(user_info)
+                    return
+            self.show_login_message(
+                "ACCOUNT DISABLED",
+                self._failed_attempt_message(config.PIN_ADMIN_LOCK_THRESHOLD),
+            )
             self.clear()
             self.entry.focus_set()
+            return
+
+        lock_state = self.db.get_pin_lockout_state(pin_key)
+        if lock_state["admin_locked"]:
+            self.db.set_pin_admin_lock(self.global_lock_key)
+            self.show_login_message(
+                "ACCOUNT DISABLED",
+                self._failed_attempt_message(config.PIN_ADMIN_LOCK_THRESHOLD),
+            )
+            self.clear()
+            self.entry.focus_set()
+            return
+
+        lock_until = lock_state["lock_until"]
+        if lock_until:
+            self.show_login_message("ACCOUNT LOCKED", self._lockout_active_message(lock_until))
+            self.clear()
+            self.entry.focus_set()
+            return
+
+        user_info = self.db.get_user_by_pin(pin)
+        if user_info:
+            self.db.reset_pin_lockout(pin_key)
+            self.on_login_success(user_info)
+            return
+
+        lock_state = self.db.record_failed_pin_attempt(
+            pin_key,
+            config.PIN_LOCKOUT_THRESHOLD,
+            config.PIN_ADMIN_LOCK_THRESHOLD,
+            config.PIN_LOCKOUT_SECONDS,
+        )
+        failed_count = lock_state["failed_count"]
+        message = self._failed_attempt_message(failed_count)
+
+        if lock_state["admin_locked"]:
+            self.db.set_pin_admin_lock(self.global_lock_key)
+            self.show_login_message("ACCOUNT DISABLED", message)
+            self.clear()
+            self.entry.focus_set()
+            return
+
+        if failed_count == config.PIN_LOCKOUT_THRESHOLD:
+            title = "ACCOUNT LOCKED"
+        else:
+            title = "INVALID PIN"
+
+        self.show_login_message(title, message)
+        self.clear()
+        self.entry.focus_set()

@@ -182,6 +182,14 @@ def _env_int(name, default):
     except (TypeError, ValueError):
         return default
 
+# --- LOGIN LOCKOUT ---
+PIN_LOCKOUT_THRESHOLD = max(1, _env_int("SMARTPOS_PIN_LOCKOUT_THRESHOLD", 3))
+PIN_ADMIN_LOCK_THRESHOLD = max(
+    PIN_LOCKOUT_THRESHOLD,
+    _env_int("SMARTPOS_PIN_ADMIN_LOCK_THRESHOLD", 5),
+)
+PIN_LOCKOUT_SECONDS = max(5, _env_int("SMARTPOS_PIN_LOCKOUT_SECONDS", 30))
+
 CLOUD_SYNC_ENABLED = _env_bool("SMARTPOS_CLOUD_SYNC_ENABLED", False)
 CLOUD_SYNC_ENDPOINT = str(os.getenv("SMARTPOS_CLOUD_SYNC_ENDPOINT", "")).strip()
 CLOUD_SYNC_API_KEY = str(os.getenv("SMARTPOS_CLOUD_SYNC_API_KEY", "")).strip()

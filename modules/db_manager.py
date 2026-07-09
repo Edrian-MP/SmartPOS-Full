@@ -12,7 +12,22 @@ logger = logging.getLogger(__name__)
 
 
 def _utc_now_str():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return _utc_now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _parse_utc_timestamp(value):
+    if not value:
+        return None
+    try:
+        return datetime.datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=datetime.timezone.utc
+        )
+    except (TypeError, ValueError):
+        return None
 
 
 class DatabaseManager:
@@ -121,6 +136,17 @@ class DatabaseManager:
                 pin TEXT PRIMARY KEY,
                 role TEXT NOT NULL,
                 name TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS login_lockouts (
+                pin_key TEXT PRIMARY KEY,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                lock_until TEXT,
+                admin_locked INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
             )
             """
         )
@@ -1577,3 +1603,124 @@ class DatabaseManager:
     def check_login(self, pin):
         user = self.get_user_by_pin(pin)
         return user["role"] if user else None
+
+    def get_pin_lockout_state(self, pin_key):
+        safe_key = str(pin_key).strip() or "EMPTY"
+
+        now = _utc_now()
+        with self._transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT failed_count, lock_until, admin_locked
+                FROM login_lockouts
+                WHERE pin_key=?
+                LIMIT 1
+                """,
+                (safe_key,),
+            ).fetchone()
+            if not row:
+                return {"failed_count": 0, "lock_until": None, "admin_locked": False}
+
+            failed_count = int(row[0] or 0)
+            lock_until = _parse_utc_timestamp(row[1])
+            admin_locked = bool(row[2])
+
+            if lock_until and lock_until <= now:
+                conn.execute(
+                    "UPDATE login_lockouts SET lock_until=NULL, updated_at=? WHERE pin_key=?",
+                    (_utc_now_str(), safe_key),
+                )
+                lock_until = None
+
+        return {
+            "failed_count": failed_count,
+            "lock_until": lock_until,
+            "admin_locked": admin_locked,
+        }
+
+    def record_failed_pin_attempt(self, pin_key, lock_threshold, admin_threshold, lock_seconds):
+        safe_key = str(pin_key).strip() or "EMPTY"
+        lock_threshold = int(lock_threshold)
+        admin_threshold = int(admin_threshold)
+        lock_seconds = int(lock_seconds)
+        now = _utc_now()
+        updated_at = _utc_now_str()
+
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT failed_count FROM login_lockouts WHERE pin_key=? LIMIT 1",
+                (safe_key,),
+            ).fetchone()
+            failed_count = int(row[0] or 0) if row else 0
+            failed_count += 1
+
+            admin_locked = failed_count >= admin_threshold
+            lock_until = None
+            if not admin_locked and failed_count == lock_threshold:
+                lock_until = now + datetime.timedelta(seconds=lock_seconds)
+
+            lock_until_str = lock_until.strftime("%Y-%m-%d %H:%M:%S") if lock_until else None
+            if row:
+                conn.execute(
+                    """
+                    UPDATE login_lockouts
+                    SET failed_count=?, lock_until=?, admin_locked=?, updated_at=?
+                    WHERE pin_key=?
+                    """,
+                    (failed_count, lock_until_str, int(admin_locked), updated_at, safe_key),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO login_lockouts (pin_key, failed_count, lock_until, admin_locked, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (safe_key, failed_count, lock_until_str, int(admin_locked), updated_at),
+                )
+
+        return {
+            "failed_count": failed_count,
+            "lock_until": lock_until,
+            "admin_locked": admin_locked,
+        }
+
+    def reset_pin_lockout(self, pin_key):
+        safe_key = str(pin_key).strip()
+        if not safe_key:
+            return
+
+        with self._transaction() as conn:
+            conn.execute("DELETE FROM login_lockouts WHERE pin_key=?", (safe_key,))
+
+    def set_pin_admin_lock(self, pin_key):
+        safe_key = str(pin_key).strip() or "EMPTY"
+        updated_at = _utc_now_str()
+
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT failed_count FROM login_lockouts WHERE pin_key=? LIMIT 1",
+                (safe_key,),
+            ).fetchone()
+            failed_count = int(row[0] or 0) if row else 0
+
+            if row:
+                conn.execute(
+                    """
+                    UPDATE login_lockouts
+                    SET admin_locked=1, lock_until=NULL, updated_at=?
+                    WHERE pin_key=?
+                    """,
+                    (updated_at, safe_key),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO login_lockouts (pin_key, failed_count, lock_until, admin_locked, updated_at)
+                    VALUES (?, ?, NULL, 1, ?)
+                    """,
+                    (safe_key, failed_count, updated_at),
+                )
+
+    def reset_all_pin_lockouts(self):
+        with self._transaction() as conn:
+            conn.execute("DELETE FROM login_lockouts")

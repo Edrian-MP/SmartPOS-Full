@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pdfinfo /home/groupnine/SmartPOS/docs/Manuscript_Change_Document.pdf)",
+      "Read(//usr/share/fonts/truetype/dejavu/**)",
+      "Bash(pdfinfo \"/home/groupnine/SmartPOS/docs/Inventory System and POS with Smart Weighing Scale for Fresh Produce edmon.pdf\")",
+      "Bash(python3 tools/generate_revised_manuscript.py)",
+      "Bash(python3 -c \"import docx; print\\('python-docx version:', docx.__version__\\)\")",
+      "Bash(pip install *)",
+      "Bash(/usr/bin/pip install *)",
+      "Bash(/usr/bin/pip3 install *)",
+      "Bash(python3 -m pip install --user python-docx)",
+      "Bash(python3 -m pip install --user --break-system-packages python-docx)",
+      "Bash(python3 -m pip install --break-system-packages python-docx)",
+      "Bash(python3 tools/generate_revised_manuscript_docx.py)",
+      "Bash(libreoffice --version)",
+      "Bash(python3 -c ' *)"
+    ]
+  }
+}
