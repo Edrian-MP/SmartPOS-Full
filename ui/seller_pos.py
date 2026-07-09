@@ -184,23 +184,20 @@ class SellerPOS:
         
         ttk.Label(top_bar, text="SMART POS", style="Brand.TLabel").pack(side=tk.LEFT)
         
-        ttk.Button(top_bar, text="LOGOUT", command=self.logout, style="Danger.TButton").pack(side=tk.RIGHT, padx=5)
-        ttk.Button(top_bar, text="PRICE CHECK", style="Secondary.TButton", command=self.open_price_check).pack(side=tk.RIGHT, padx=5)
-        self.btn_mode = tk.Button(top_bar, text="⚡ AUTO MODE", font=("Segoe UI", 11, "bold"),
-                                  bg="#27ae60", fg="white", relief="flat", padx=12, pady=6,
-                                  command=self.toggle_mode)
+        top_bar_btn_config = {
+            "font": ("Segoe UI", 11, "bold"),
+            "relief": "flat",
+            "padx": 12,
+            "pady": 6
+        }
+        
+        tk.Button(top_bar, text="LOGOUT", command=self.logout, bg="#c0392b", fg="white", **top_bar_btn_config).pack(side=tk.RIGHT, padx=5)
+        tk.Button(top_bar, text="PRICE CHECK", command=self.open_price_check, bg="white", fg="#2c3e50", **top_bar_btn_config).pack(side=tk.RIGHT, padx=5)
+        
+        self.btn_mode = tk.Button(top_bar, text="⚡ AUTO MODE", bg="#27ae60", fg="white", command=self.toggle_mode, **top_bar_btn_config)
         self.btn_mode.pack(side=tk.RIGHT, padx=10)
-        self.btn_manual_training = tk.Button(
-            top_bar,
-            text="TRAIN ON",
-            font=("Segoe UI", 10, "bold"),
-            bg="#16a085",
-            fg="white",
-            relief="flat",
-            padx=10,
-            pady=6,
-            command=self.toggle_manual_post_sale_training
-        )
+        
+        self.btn_manual_training = tk.Button(top_bar, text="TRAIN ON", bg="#3498db", fg="white", command=self.toggle_manual_post_sale_training, **top_bar_btn_config)
         self.btn_manual_training.pack(side=tk.RIGHT, padx=5)
         self._apply_manual_post_sale_training_ui()
 
@@ -304,10 +301,10 @@ class SellerPOS:
         btn_frame = tk.Frame(right_panel, bg="white")
         btn_frame.pack(side=tk.BOTTOM, fill=tk.X)
         
-        ttk.Button(btn_frame, text="VOID SELECTED", style="Danger.TButton", command=self.void_item).pack(fill=tk.X, pady=5)
-        ttk.Button(btn_frame, text="UNDO LAST", style="Secondary.TButton", command=self.undo_last_action).pack(fill=tk.X, pady=5)
-        ttk.Button(btn_frame, text="ADD TO CART", style="Primary.TButton", command=self.add_to_cart).pack(fill=tk.X, pady=5)
-        ttk.Button(btn_frame, text="CHECKOUT / PRINT", style="Primary.TButton", command=self.checkout).pack(fill=tk.X, pady=(15, 0))
+        ttk.Button(btn_frame, text="VOID SELECTED", style="CheckoutDanger.TButton", command=self.void_item).pack(fill=tk.X, pady=5)
+        ttk.Button(btn_frame, text="UNDO LAST", style="CheckoutSecondary.TButton", command=self.undo_last_action).pack(fill=tk.X, pady=5)
+        ttk.Button(btn_frame, text="ADD TO CART", style="CheckoutPrimary.TButton", command=self.add_to_cart).pack(fill=tk.X, pady=5)
+        ttk.Button(btn_frame, text="CHECKOUT / PRINT", style="CheckoutPrimary.TButton", command=self.checkout).pack(fill=tk.X, pady=(15, 0))
 
         self.lbl_total = tk.Label(right_panel, text="Total: ₱ 0.00", font=("Segoe UI", 24, "bold"), fg=config.ACCENT_COLOR, bg="white")
         self.lbl_total.pack(side=tk.BOTTOM, pady=15)

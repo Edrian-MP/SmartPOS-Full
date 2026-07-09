@@ -67,6 +67,25 @@ def apply_styles(root):
     style.map("Secondary.TButton",
               background=[('active', '#ecf0f1')])
 
+    # --- CHECKOUT BUTTON GROUP (Shared Size) ---
+    checkout_font = ("Segoe UI", 12, "bold")
+    checkout_padding = 12
+
+    style.configure("CheckoutPrimary.TButton", 
+                    font=checkout_font, padding=checkout_padding, 
+                    background=ACCENT_COLOR, foreground="white", borderwidth=0)
+    style.map("CheckoutPrimary.TButton", background=[('active', '#2980b9'), ('pressed', '#1f618d')])
+    
+    style.configure("CheckoutDanger.TButton", 
+                    font=checkout_font, padding=checkout_padding, 
+                    background=DANGER_COLOR, foreground="white", borderwidth=0)
+    style.map("CheckoutDanger.TButton", background=[('active', '#e74c3c')])
+    
+    style.configure("CheckoutSecondary.TButton",
+                    font=checkout_font, padding=checkout_padding,
+                    background="white", foreground=TEXT_DARK, borderwidth=1, relief="solid", bordercolor=BORDER_COLOR)
+    style.map("CheckoutSecondary.TButton", background=[('active', '#ecf0f1')])
+
     # --- LABELS ---
     style.configure("Header.TLabel", 
                     background=BG_COLOR, 

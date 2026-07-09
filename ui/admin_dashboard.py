@@ -14,6 +14,66 @@ import logging
 import config
 from ui.virtual_keyboard import VirtualKeyboard
 from tkcalendar import DateEntry
+from modules.pdf_report import generate_sales_history_pdf
+
+class TouchDateEntry(DateEntry):
+    def __init__(self, master=None, **kw):
+        if 'font' not in kw:
+            kw['font'] = ("Segoe UI", 14)
+        super().__init__(master, **kw)
+        self.bind("<ButtonPress-1>", self._on_tap)
+        
+        # Attempt to make any global combobox arrows slightly larger for the touchscreen
+        style = ttk.Style(self.master)
+        style.configure('TCombobox', arrowsize=22)
+
+    def _on_tap(self, event=None):
+        if not self._top_cal or not self._top_cal.winfo_ismapped():
+            self.drop_down()
+
+    def drop_down(self):
+        # Call the original drop_down to construct and map the calendar
+        super().drop_down()
+        
+        # Ensure it stays on screen
+        if self._top_cal:
+            self._top_cal.update_idletasks()
+            w = self._top_cal.winfo_width()
+            h = self._top_cal.winfo_height()
+            x = self._top_cal.winfo_x()
+            y = self._top_cal.winfo_y()
+            
+            screen_w = self.winfo_screenwidth()
+            screen_h = self.winfo_screenheight()
+            
+            new_x, new_y = x, y
+            if x + w > screen_w:
+                new_x = screen_w - w - 10
+            if x < 0:
+                new_x = 10
+                
+            if y + h > screen_h:
+                new_y = screen_h - h - 10
+            if y < 0:
+                new_y = 10
+                
+            if new_x != x or new_y != y:
+                self._top_cal.geometry(f"+{new_x}+{new_y}")
+
+    def _on_focus_out_cal(self, event):
+        if self.state() == 'readonly' and not self.winfo_ismapped():
+            return
+            
+        focused = self.focus_displayof()
+        if focused is not None:
+            if focused.winfo_toplevel() == self.winfo_toplevel() and focused != self:
+                if self._top_cal:
+                    self._top_cal.withdraw()
+                return
+            return
+            
+        if self._top_cal:
+            self._top_cal.withdraw()
 
 logger = logging.getLogger(__name__)
 
@@ -199,25 +259,35 @@ class AdminDashboard:
         self.running = False
         self.logout_cb()
 
-    def show_custom_error(self, parent, title, message):
-        err_win = tk.Toplevel(parent)
-        err_win.configure(bg="white", highlightbackground="#c0392b", highlightthickness=2)
-        err_win.transient(parent)
-        err_win.overrideredirect(True)
-        err_win.attributes('-topmost', True)
+    def _show_custom_dialog(self, parent, title, message, color, button_style):
+        win = tk.Toplevel(parent)
+        win.configure(bg="white", highlightbackground=color, highlightthickness=2)
+        win.transient(parent)
+        win.overrideredirect(True)
+        win.attributes('-topmost', True)
         
         parent.update_idletasks()
-        cw, ch = 300, 150
+        cw, ch = 380, 200
         cx = parent.winfo_x() + (parent.winfo_width() - cw) // 2
         cy = parent.winfo_y() + (parent.winfo_height() - ch) // 2
-        err_win.geometry(f"{cw}x{ch}+{cx}+{cy}")
+        win.geometry(f"{cw}x{ch}+{cx}+{cy}")
         
-        ttk.Label(err_win, text=title, font=("Segoe UI", 12, "bold"), background="white", foreground="#c0392b").pack(pady=(15, 5))
-        ttk.Label(err_win, text=message, background="white", wraplength=280).pack(pady=5)
-        ttk.Button(err_win, text="OK", command=err_win.destroy, style="Danger.TButton").pack(pady=15)
+        win.bind("<Escape>", lambda e: win.destroy())
         
-        err_win.update_idletasks()
-        err_win.grab_set()
+        tk.Button(win, text="OK", command=win.destroy, bg=color, fg="white", font=("Segoe UI", 11, "bold"), relief="flat", padx=20, pady=5).pack(side=tk.BOTTOM, pady=15)
+        
+        ttk.Label(win, text=title, font=("Segoe UI", 12, "bold"), background="white", foreground=color).pack(side=tk.TOP, pady=(15, 5))
+        ttk.Label(win, text=message, background="white", wraplength=280).pack(side=tk.TOP, pady=5)
+        
+        win.update_idletasks()
+        win.grab_set()
+        win.wait_window()
+
+    def show_custom_error(self, parent, title, message):
+        self._show_custom_dialog(parent, title, message, "#c0392b", "Danger.TButton")
+
+    def show_custom_info(self, parent, title, message):
+        self._show_custom_dialog(parent, title, message, config.SUCCESS_COLOR, "Primary.TButton")
 
     def _inventory_action(self, product_name):
         return lambda n=product_name: self._open_inventory_item_dialog(n)
@@ -663,17 +733,14 @@ class AdminDashboard:
         cam_card = tk.Frame(body, bg="white", relief="solid", bd=1)
         cam_card.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
 
-        tk.Label(cam_card, text="LIVE CAMERA PREVIEW", font=("Segoe UI", 10, "bold"),
-                 bg="white", fg="#7f8c8d").pack(pady=(14, 6))
+        tk.Label(cam_card, text="Live Camera Feed", font=("Segoe UI", 11, "bold"),
+                 bg="white", fg="#2c3e50").pack(pady=(15, 10))
 
         cam_border = tk.Frame(cam_card, bg="#2c3e50", padx=4, pady=4)
         cam_border.pack(expand=True)
 
         self.train_cam_lbl = tk.Label(cam_border, bg="#2c3e50", width=480, height=360)
         self.train_cam_lbl.pack()
-
-        tk.Label(cam_card, text="Position the product clearly in frame before capturing.",
-                 font=("Segoe UI", 9), bg="white", fg="#95a5a6").pack(pady=(6, 14))
 
         # ── RIGHT: controls card ─────────────────────────────────────────
         ctrl_card = tk.Frame(body, bg="white", relief="solid", bd=1, width=300)
@@ -688,9 +755,7 @@ class AdminDashboard:
 
         # Label entry
         tk.Label(ctrl_card, text="Product Label", font=("Segoe UI", 11, "bold"),
-                 bg="white", fg="#2c3e50").pack(anchor="w", padx=20)
-        tk.Label(ctrl_card, text="Enter the exact product name for capture or upload.",
-                 font=("Segoe UI", 9), bg="white", fg="#95a5a6").pack(anchor="w", padx=20, pady=(2, 6))
+                 bg="white", fg="#2c3e50").pack(anchor="w", padx=20, pady=(0, 6))
 
         self.ent_train_name = ttk.Entry(ctrl_card, font=("Segoe UI", 13))
         self.ent_train_name.pack(fill=tk.X, padx=20, pady=(0, 4))
@@ -771,16 +836,6 @@ class AdminDashboard:
                                            style="Primary.TButton", command=self.run_training_action)
         self.btn_train_action.pack(fill=tk.X, padx=20, pady=(0, 10), ipady=6)
         self.on_training_mode_changed()
-
-        # Instructions
-        instr = (
-            "Tips:\n"
-            "• Capture mode: place product and tap capture\n"
-            "• Upload mode: choose a folder of product images\n"
-            "• Images are saved under the typed product label"
-        )
-        tk.Label(ctrl_card, text=instr, font=("Segoe UI", 9), bg="white", fg="#7f8c8d",
-                 justify="left", anchor="nw").pack(anchor="w", padx=20, pady=(4, 18))
 
         self.update_train_cam()
 
@@ -1140,15 +1195,15 @@ class AdminDashboard:
         bar.pack(fill=tk.X, pady=(0, 10))
         ttk.Label(bar, text="Start Date (YYYY-MM-DD):", style="Body.TLabel").pack(side=tk.LEFT, padx=(5, 2))
         self.start_date_var = tk.StringVar()
-        DateEntry(bar, textvariable=self.start_date_var, width=12, font=("Segoe UI", 11), date_pattern='y-mm-dd').pack(side=tk.LEFT, padx=(0, 10))
+        TouchDateEntry(bar, textvariable=self.start_date_var, width=12, font=("Segoe UI", 14), date_pattern='y-mm-dd').pack(side=tk.LEFT, padx=(0, 10), ipady=4)
         
         ttk.Label(bar, text="End Date (YYYY-MM-DD):", style="Body.TLabel").pack(side=tk.LEFT, padx=(5, 2))
         self.end_date_var = tk.StringVar()
-        DateEntry(bar, textvariable=self.end_date_var, width=12, font=("Segoe UI", 11), date_pattern='y-mm-dd').pack(side=tk.LEFT, padx=(0, 10))
+        TouchDateEntry(bar, textvariable=self.end_date_var, width=12, font=("Segoe UI", 14), date_pattern='y-mm-dd').pack(side=tk.LEFT, padx=(0, 10), ipady=4)
         
         ttk.Button(bar, text="REFRESH DATA", style="Secondary.TButton", command=self.refresh_history).pack(side=tk.RIGHT)
-        
-        ttk.Button(bar, text="VIEW RECEIPT", style="Primary.TButton", command=self.view_selected_receipt).pack(side=tk.RIGHT, padx=10)
+        ttk.Button(bar, text="EXPORT PDF", style="Secondary.TButton", command=self.export_history_pdf).pack(side=tk.RIGHT, padx=10)
+        ttk.Button(bar, text="VIEW RECEIPT", style="Primary.TButton", command=self.view_selected_receipt).pack(side=tk.RIGHT)
         
         cols = ("Time", "ID", "Items", "Total", "Seller", "Method")
         col_widths = {"Time": 160, "ID": 120, "Items": 60, "Total": 100, "Seller": 150, "Method": 100}
@@ -1179,6 +1234,7 @@ class AdminDashboard:
         start_date = self.start_date_var.get().strip() or None
         end_date = self.end_date_var.get().strip() or None
         data = self.db.get_history_grouped(start_date=start_date, end_date=end_date)
+        self._current_history_data = data
         if not data:
             return
 
@@ -1292,6 +1348,23 @@ class AdminDashboard:
         dialog.update_idletasks()
         dialog.grab_set()
 
+    def export_history_pdf(self):
+        if not hasattr(self, '_current_history_data') or not self._current_history_data:
+            self.show_custom_error(self.root, "Export Failed", "No transactions were found for the selected date range.\n\nNothing was exported.")
+            return
+            
+        start_date = self.start_date_var.get().strip()
+        end_date = self.end_date_var.get().strip()
+        
+        try:
+            filepath = generate_sales_history_pdf(self._current_history_data, start_date, end_date)
+            msg = "Sales report exported successfully.\n\nSaved to the Reports folder."
+            self.show_custom_info(self.root, "✔ Export Successful", msg)
+            logger.info(f"Sales report generated at: {filepath}")
+        except Exception as e:
+            logger.error(f"Failed to generate PDF: {e}")
+            self.show_custom_error(self.root, "Export Failed", f"Failed to generate PDF:\n{str(e)}")
+
     def build_reports_tab(self):
         panel = ttk.Frame(self.tab_report, style="Card.TFrame")
         panel.pack(fill=tk.BOTH, expand=True)
@@ -1341,47 +1414,47 @@ class AdminDashboard:
         action_buttons = tk.Frame(status_header, bg="#f8f9fa")
         action_buttons.pack(side=tk.RIGHT)
 
-        action_button_width = 13
+        REPORT_BUTTON_WIDTH = 18
         ttk.Button(
             action_buttons,
             text="Refresh",
             style="ReportsSecondary.TButton",
-            width=action_button_width,
+            width=REPORT_BUTTON_WIDTH,
             command=self.refresh_cloud_sync_status
         ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(
             action_buttons,
             text="Sync Now",
             style="ReportsPrimary.TButton",
-            width=action_button_width,
+            width=REPORT_BUTTON_WIDTH,
             command=self.sync_cloud_now
         ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(
             action_buttons,
             text="Retry Failed",
             style="ReportsSecondary.TButton",
-            width=action_button_width,
+            width=REPORT_BUTTON_WIDTH,
             command=self.retry_failed_sync_now
         ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(
             action_buttons,
             text="View Failed",
             style="ReportsSecondary.TButton",
-            width=action_button_width,
+            width=REPORT_BUTTON_WIDTH,
             command=self.open_failed_sync_items_popup
         ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(
             action_buttons,
             text="Cloud Reports",
             style="ReportsPrimary.TButton",
-            width=action_button_width,
+            width=REPORT_BUTTON_WIDTH,
             command=self.open_cloud_reports_popup
         ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(
             action_buttons,
             text="Advanced",
             style="ReportsSecondary.TButton",
-            width=action_button_width,
+            width=REPORT_BUTTON_WIDTH,
             command=self.open_sync_advanced_actions_popup
         ).pack(side=tk.LEFT)
 
