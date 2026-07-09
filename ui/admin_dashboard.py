@@ -409,7 +409,9 @@ class AdminDashboard:
         
         action_bar = tk.Frame(panel, bg="#f4f6f9")
         action_bar.pack(fill=tk.X, pady=(0, 10))
-        ttk.Button(action_bar, text="+ ADD NEW PRODUCT", command=self.on_add_product, style="Primary.TButton").pack(side=tk.RIGHT)
+        ttk.Button(action_bar, text="+ ADD NEW PRODUCT", command=self.on_add_product, style="Primary.TButton", width=18).pack(side=tk.RIGHT)
+        ttk.Button(action_bar, text="⬆️ PUSH TO CLOUD", command=self.on_push_to_cloud, style="Primary.TButton", width=18).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(action_bar, text="⬇️ PULL FROM CLOUD", command=self.on_sync_from_cloud, style="Primary.TButton", width=18).pack(side=tk.RIGHT)
         
         header_frame = tk.Frame(panel, bg="#f4f6f9")
         header_frame.pack(fill=tk.X, pady=(0, 10))
@@ -432,6 +434,21 @@ class AdminDashboard:
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         self.refresh_inventory()
+
+    def on_sync_from_cloud(self):
+        success, message = self.db.sync_inventory_from_supabase()
+        if success:
+            self.show_custom_info(self.root, "Pull Complete", message)
+            self.refresh_inventory()
+        else:
+            self.show_custom_error(self.root, "Pull Failed", message)
+
+    def on_push_to_cloud(self):
+        success, message = self.db.push_inventory_to_supabase()
+        if success:
+            self.show_custom_info(self.root, "Push Complete", message)
+        else:
+            self.show_custom_error(self.root, "Push Failed", message)
 
     def refresh_inventory(self):
         self.scroll_frame.columnconfigure((0, 1, 2), weight=1, uniform="prod_grid")

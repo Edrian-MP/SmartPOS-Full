@@ -4,6 +4,7 @@ import logging
 import os
 import sqlite3
 import uuid
+import urllib.request
 from contextlib import contextmanager
 
 from config import DB_PATH
@@ -1732,3 +1733,66 @@ class DatabaseManager:
     def reset_all_pin_lockouts(self):
         with self._transaction() as conn:
             conn.execute("DELETE FROM login_lockouts")
+
+    def _fetch_cloud_rows(self, query_path):
+        supabase_url = str(os.getenv("SUPABASE_URL", "")).strip().rstrip("/")
+        supabase_key = str(os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")).strip()
+        
+        if not supabase_url or not supabase_key:
+            return None, "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in environment."
+
+        endpoint = f"{supabase_url}/rest/v1/{query_path}"
+        headers = {
+            "apikey": supabase_key,
+            "Authorization": f"Bearer {supabase_key}",
+        }
+        
+        req = urllib.request.Request(endpoint, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=12) as response:
+                payload = response.read().decode("utf-8", errors="replace")
+            return json.loads(payload), ""
+        except Exception as e:
+            return None, str(e)
+
+    def sync_inventory_from_supabase(self):
+        try:
+            catalog, error = self._fetch_cloud_rows("products")
+            if error:
+                return False, error
+                
+            for row in catalog:
+                self.update_product(row['name'], float(row['price']), float(row['stock']))
+                
+            return True, "Cloud sync successful"
+        except Exception as e:
+            return False, str(e)
+
+    def push_inventory_to_supabase(self):
+        try:
+            supabase_url = str(os.getenv("SUPABASE_URL", "")).strip().rstrip("/")
+            supabase_key = str(os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")).strip()
+            
+            if not supabase_url or not supabase_key:
+                return False, "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in environment."
+
+            endpoint = f"{supabase_url}/rest/v1/products?on_conflict=name"
+            headers = {
+                "apikey": supabase_key,
+                "Authorization": f"Bearer {supabase_key}",
+                "Content-Type": "application/json",
+                "Prefer": "resolution=merge-duplicates"
+            }
+            
+            local_products = self.get_all_products()
+            # get_all_products returns (name, price, stock)
+            payload_list = [{"name": p[0], "price": float(p[1]), "stock": float(p[2])} for p in local_products]
+            payload_bytes = json.dumps(payload_list).encode('utf-8')
+            
+            req = urllib.request.Request(endpoint, data=payload_bytes, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=12) as response:
+                response.read() # Read response to ensure completion
+                
+            return True, "Local inventory successfully pushed to Cloud."
+        except Exception as e:
+            return False, str(e)
