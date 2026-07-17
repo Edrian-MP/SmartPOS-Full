@@ -1961,3 +1961,32 @@
 2026-07-17 20:24:46,586 level=INFO module=modules.checkout_service message=Print retry worker started interval=15s
 2026-07-17 20:24:46,587 level=INFO module=__main__ message=Startup health checks passed.
 2026-07-17 20:24:46,588 level=INFO module=__main__ message=Startup cloud sync replay: Synced 0 record(s).
+2026-07-17 21:11:09,472 level=INFO module=__main__ message=Started local cloud receiver on 127.0.0.1:8080
+2026-07-17 21:11:09,473 level=INFO module=modules.cloud_sync message=Cloud sync worker started endpoint=http://127.0.0.1:8080/sync
+2026-07-17 21:11:09,474 level=INFO module=drivers.camera_driver message=Using stable /dev/v4l/by-id discovery order: [0, 4, 2]
+2026-07-17 21:11:10,356 level=INFO module=drivers.camera_driver message=Found Camera at Port 0
+2026-07-17 21:11:11,229 level=INFO module=drivers.camera_driver message=Found Camera at Port 4
+2026-07-17 21:11:12,175 level=INFO module=drivers.camera_driver message=Found Camera at Port 2
+2026-07-17 21:11:12,176 level=INFO module=drivers.camera_driver message=Applied fixed camera port order: [4, 0, 2]
+2026-07-17 21:11:13,488 level=INFO module=modules.ai_engine message=Successfully loaded Keras MobileNetV2 feature extractor from imagenet-online.
+2026-07-17 21:11:13,497 level=INFO module=modules.ai_engine message=AI engine ready (extractor=imagenet-online, profiles=994, knn_trained=True)
+2026-07-17 21:11:15,511 level=INFO module=modules.checkout_service message=Print retry worker started interval=15s
+2026-07-17 21:11:15,513 level=INFO module=__main__ message=Startup health checks passed.
+2026-07-17 21:11:15,514 level=INFO module=__main__ message=Startup cloud sync replay: Synced 0 record(s).
+2026-07-17 21:15:27,577 level=INFO module=modules.checkout_service message=Print retry worker stopped
+2026-07-17 21:15:28,556 level=INFO module=modules.cloud_sync message=Cloud sync worker stopped.
+2026-07-17 21:20:43,498 level=INFO module=__main__ message=Started local cloud receiver on 127.0.0.1:8080
+2026-07-17 21:20:43,499 level=INFO module=modules.cloud_sync message=Cloud sync worker started endpoint=http://127.0.0.1:8080/sync
+2026-07-17 21:20:43,500 level=INFO module=drivers.camera_driver message=Using stable /dev/v4l/by-id discovery order: [0, 4, 2]
+2026-07-17 21:20:44,381 level=INFO module=drivers.camera_driver message=Found Camera at Port 0
+2026-07-17 21:20:45,258 level=INFO module=drivers.camera_driver message=Found Camera at Port 4
+2026-07-17 21:20:46,190 level=INFO module=drivers.camera_driver message=Found Camera at Port 2
+2026-07-17 21:20:46,190 level=INFO module=drivers.camera_driver message=Applied fixed camera port order: [4, 0, 2]
+2026-07-17 21:20:47,394 level=INFO module=modules.ai_engine message=Successfully loaded Keras MobileNetV2 feature extractor from imagenet-online.
+2026-07-17 21:20:47,407 level=INFO module=modules.ai_engine message=AI engine ready (extractor=imagenet-online, profiles=994, knn_trained=True)
+2026-07-17 21:20:49,425 level=INFO module=modules.checkout_service message=Print retry worker started interval=15s
+2026-07-17 21:20:49,428 level=INFO module=__main__ message=Startup health checks passed.
+2026-07-17 21:20:49,430 level=INFO module=__main__ message=Startup cloud sync replay: Synced 0 record(s).
+2026-07-17 21:22:09,286 level=INFO module=ui.admin_dashboard message=Sales report generated at: /home/groupnine/SmartPOS_FinalDefense/Reports/Sales_Report_2026-07-17_21-22-08.pdf
+2026-07-17 21:22:20,457 level=INFO module=modules.checkout_service message=Print retry worker stopped
+2026-07-17 21:22:20,540 level=INFO module=modules.cloud_sync message=Cloud sync worker stopped.
