@@ -113,7 +113,11 @@ class CloudSyncWorker:
             try:
                 with self._sync_lock:
                     synced_count = self._sync_once()
-                self._set_status(synced_count=synced_count, error_message="")
+                # Automatic pulling is disabled. Pulls are triggered via the Admin Dashboard.
+                if synced_count > 0:
+                    self._set_status(synced_count=synced_count, error_message="")
+                    logger.info("Syncing: Pushed %d records", synced_count)
+                    
             except Exception as sync_error:
                 logger.warning("Cloud sync loop error: %s", sync_error)
                 self._set_status(error_message=str(sync_error))
@@ -123,6 +127,16 @@ class CloudSyncWorker:
                 step = min(1.0, remaining)
                 time.sleep(step)
                 remaining -= step
+
+    def _pull_once(self):
+        try:
+            from modules.db_manager import DatabaseManager
+            db = DatabaseManager(self.db_path)
+            
+            return db.pull_all_products()
+        except Exception as e:
+            logger.error("Cloud sync _pull_once error: %s", e)
+            return False, str(e)
 
     def _connect(self):
         conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
@@ -228,6 +242,9 @@ class CloudSyncWorker:
             "sent_at": self._now_str(),
         }
         encoded_body = json.dumps(body, ensure_ascii=True).encode("utf-8")
+        
+        logger.info("CloudSyncWorker Sending payload: %s", json.dumps(payload))
+
 
         headers = {
             "Content-Type": "application/json",

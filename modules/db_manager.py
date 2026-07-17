@@ -87,7 +87,7 @@ class DatabaseManager:
             """
             CREATE TABLE IF NOT EXISTS products (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
                 price REAL NOT NULL CHECK(price >= 0),
                 stock REAL NOT NULL CHECK(stock >= 0),
                 image_path TEXT
@@ -137,6 +137,18 @@ class DatabaseManager:
                 pin TEXT PRIMARY KEY,
                 role TEXT NOT NULL,
                 name TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS inventory_adjustments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_name TEXT NOT NULL,
+                quantity REAL NOT NULL,
+                adjustment_type TEXT NOT NULL,
+                notes TEXT,
+                timestamp TEXT NOT NULL
             )
             """
         )
@@ -235,11 +247,13 @@ class DatabaseManager:
         )
 
     def check_schema_updates(self, conn):
+        self._ensure_column(conn, "products", "deleted", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column(conn, "sales", "payment_method", "TEXT NOT NULL DEFAULT 'Cash'")
         self._ensure_column(conn, "sales", "seller_pin", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column(conn, "sales", "seller_name", "TEXT NOT NULL DEFAULT 'Unknown'")
         self._ensure_column(conn, "sales", "seller_role", "TEXT NOT NULL DEFAULT 'Unknown'")
         self._ensure_column(conn, "sales", "sync_event_id", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column(conn, "inventory_adjustments", "notes", "TEXT")
 
         self._ensure_column(conn, "sync_queue", "sync_event_id", "TEXT")
         self._ensure_column(conn, "sync_queue", "transaction_id", "TEXT")
@@ -546,9 +560,22 @@ class DatabaseManager:
         normalized_key = self._normalize_product_key(name)
         with self._transaction() as conn:
             conn.execute(
-                "DELETE FROM products WHERE LOWER(TRIM(name))=?",
+                "UPDATE products SET deleted = 1 WHERE LOWER(TRIM(name))=?",
                 (normalized_key,),
             )
+            
+            row = conn.execute("SELECT id, price, stock, image_path FROM products WHERE LOWER(TRIM(name))=?", (normalized_key,)).fetchone()
+            if row:
+                payload = {
+                    "entity_type": "product_update",
+                    "id": row[0],
+                    "name": name,
+                    "price": row[1],
+                    "stock": row[2],
+                    "image_path": row[3],
+                    "deleted": 1
+                }
+                self._enqueue_sync_record_conn(conn, "product_update", payload)
 
     def update_product(self, name, price, stock):
         normalized_key = self._normalize_product_key(name)
@@ -573,7 +600,7 @@ class DatabaseManager:
     def get_all_products(self):
         with self._connection() as conn:
             rows = conn.execute(
-                "SELECT name, price, stock FROM products ORDER BY name COLLATE NOCASE ASC"
+                "SELECT name, price, stock FROM products WHERE deleted = 0 ORDER BY name COLLATE NOCASE ASC"
             ).fetchall()
             return rows
 
@@ -581,7 +608,7 @@ class DatabaseManager:
         normalized_key = self._normalize_product_key(name)
         with self._connection() as conn:
             row = conn.execute(
-                "SELECT price FROM products WHERE LOWER(TRIM(name))=? LIMIT 1",
+                "SELECT price FROM products WHERE LOWER(TRIM(name))=? AND deleted = 0 LIMIT 1",
                 (normalized_key,),
             ).fetchone()
             return float(row[0]) if row else 0.0
@@ -604,6 +631,169 @@ class DatabaseManager:
             )
             if result.rowcount != 1:
                 raise ValueError("Insufficient stock or product not found.")
+                
+    @staticmethod
+    def format_iso_date(iso_string):
+        """Parses a raw ISO-8601 string and returns a clean YYYY-MM-DD HH:MM:SS string."""
+        if not iso_string:
+            return ""
+        try:
+            from datetime import datetime
+            dt = datetime.fromisoformat(str(iso_string).replace("Z", "+00:00"))
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return str(iso_string).replace("T", " ")[:19]
+
+    def record_inventory_adjustment(self, product_name, quantity, adjustment_type, notes=""):
+        normalized_key = self._normalize_product_key(product_name)
+        stock_weight = self._safe_float(quantity, -1)
+        if stock_weight <= 0:
+            return False, "Weight must be greater than zero."
+            
+        timestamp = _utc_now_str()
+        
+        try:
+            with self._transaction() as conn:
+                # 1. Decrease the inventory count atomically
+                result = conn.execute(
+                    """
+                    UPDATE products
+                    SET stock = stock - ?
+                    WHERE LOWER(TRIM(name))=?
+                      AND stock >= ?
+                    """,
+                    (stock_weight, normalized_key, stock_weight),
+                )
+                if result.rowcount != 1:
+                    raise ValueError("Insufficient stock or product not found.")
+                    
+                # 2. Insert the transaction details into the local table
+                conn.execute(
+                    """
+                    INSERT INTO inventory_adjustments (product_name, quantity, adjustment_type, notes, timestamp)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (product_name, quantity, adjustment_type, notes, timestamp),
+                )
+        except Exception as e:
+            logger.error(f"Failed to record local inventory adjustment: {e}")
+            return False, str(e)
+            
+        return True, "Adjustment recorded locally. Awaiting manual bulk sync."
+
+    def get_all_inventory_adjustments(self):
+        with self._connection() as conn:
+            return conn.execute(
+                """
+                SELECT product_name, quantity, adjustment_type, notes, timestamp 
+                FROM inventory_adjustments 
+                ORDER BY timestamp DESC
+                """
+            ).fetchall()
+
+    def push_all_adjustments(self):
+        try:
+            import urllib.request, json
+            supabase_url = str(os.getenv("SUPABASE_URL", "")).strip().rstrip("/")
+            supabase_key = str(os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")).strip()
+            
+            if not supabase_url or not supabase_key:
+                return False, "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in environment."
+
+            endpoint = f"{supabase_url}/rest/v1/inventory_adjustments"
+            headers = {
+                "apikey": supabase_key,
+                "Authorization": f"Bearer {supabase_key}",
+                "Content-Type": "application/json",
+                "Prefer": "resolution=merge-duplicates"
+            }
+            
+            # Step 1: Clear Supabase
+            try:
+                del_req = urllib.request.Request(f"{endpoint}?product_name=not.is.null", headers=headers, method="DELETE")
+                with urllib.request.urlopen(del_req, timeout=12) as response:
+                    response.read()
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode('utf-8', errors='replace')
+                logger.error("Supabase DELETE HTTP Error: %s", err_body)
+                return False, f"Supabase Delete Error: {err_body}"
+
+            # Step 2: Push all local adjustments
+            with self._connection() as conn:
+                local_adj = conn.execute("SELECT product_name, quantity, adjustment_type, notes, timestamp FROM inventory_adjustments").fetchall()
+                
+            payload_list = [
+                {
+                    "product_name": p[0],
+                    "quantity": float(p[1]),
+                    "adjustment_type": p[2],
+                    "notes": p[3],
+                    "timestamp": p[4]
+                }
+                for p in local_adj
+            ]
+            if payload_list:
+                payload_bytes = json.dumps(payload_list).encode('utf-8')
+                req = urllib.request.Request(endpoint, data=payload_bytes, headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=12) as response:
+                        response.read() # Read response to ensure completion
+                except urllib.error.HTTPError as e:
+                    err_body = e.read().decode('utf-8', errors='replace')
+                    logger.error("Supabase POST HTTP Error: %s", err_body)
+                    return False, f"Supabase POST Error: {err_body}"
+                    
+            return True, "Local adjustments successfully pushed to Cloud."
+        except Exception as e:
+            logger.error("push_all_adjustments Exception: %s", str(e))
+            return False, str(e)
+
+    def pull_all_adjustments(self):
+        try:
+            import urllib.request, json
+            supabase_url = str(os.getenv("SUPABASE_URL", "")).strip().rstrip("/")
+            supabase_key = str(os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")).strip()
+            
+            if not supabase_url or not supabase_key:
+                return False, "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY."
+
+            endpoint = f"{supabase_url}/rest/v1/inventory_adjustments?select=*"
+            headers = {
+                "apikey": supabase_key,
+                "Authorization": f"Bearer {supabase_key}"
+            }
+            
+            req = urllib.request.Request(endpoint, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as response:
+                cloud_data = json.loads(response.read().decode('utf-8'))
+                
+            if not cloud_data:
+                with self._transaction() as conn:
+                    conn.execute("DELETE FROM inventory_adjustments")
+                return True, "Cloud database is empty. Local database cleared."
+
+            pulled_count = 0
+            with self._transaction() as conn:
+                conn.execute("DELETE FROM inventory_adjustments")
+                
+                for row in cloud_data:
+                    p_name = row.get("product_name")
+                    qty = float(row.get("quantity", 0))
+                    adj_type = row.get("adjustment_type")
+                    notes = row.get("notes")
+                    tstamp = self.format_iso_date(row.get("timestamp"))
+                    
+                    conn.execute(
+                        "INSERT INTO inventory_adjustments (product_name, quantity, adjustment_type, notes, timestamp) VALUES (?, ?, ?, ?, ?)",
+                        (p_name, qty, adj_type, notes, tstamp)
+                    )
+                    pulled_count += 1
+                    
+            return True, f"Successfully pulled {pulled_count} new adjustments."
+        except Exception as e:
+            return False, str(e)
+
+    # --- CLOUD SYNC QUEUE ---
 
     # --- TRANSACTIONS, PRINT, SYNC ---
     def _build_sync_payload(
@@ -772,7 +962,7 @@ class DatabaseManager:
                     """
                     SELECT name, price, stock
                     FROM products
-                    WHERE LOWER(TRIM(name))=?
+                    WHERE LOWER(TRIM(name))=? AND deleted = 0
                     LIMIT 1
                     """,
                     (item["name_key"],),
@@ -1755,18 +1945,59 @@ class DatabaseManager:
         except Exception as e:
             return None, str(e)
 
-    def sync_inventory_from_supabase(self):
+    def pull_all_products(self):
         try:
-            catalog, error = self._fetch_cloud_rows("products")
-            if error:
-                return False, error
+            import urllib.request, json
+            supabase_url = str(os.getenv("SUPABASE_URL", "")).strip().rstrip("/")
+            supabase_key = str(os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")).strip()
+            
+            if not supabase_url or not supabase_key:
+                return False, "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY."
+            
+            endpoint = f"{supabase_url}/rest/v1/products?select=*"
                 
-            for row in catalog:
-                self.update_product(row['name'], float(row['price']), float(row['stock']))
+            headers = {
+                "apikey": supabase_key,
+                "Authorization": f"Bearer {supabase_key}"
+            }
+            
+            req = urllib.request.Request(endpoint, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as response:
+                cloud_data = json.loads(response.read().decode('utf-8'))
                 
-            return True, "Cloud sync successful"
+            if not cloud_data:
+                with self._transaction() as conn:
+                    conn.execute("DELETE FROM products")
+                return True, "Cloud database is empty. Local database cleared."
+                
+            pulled_count = 0
+            with self._transaction() as conn:
+                conn.execute("DELETE FROM products")
+                
+                for row in cloud_data:
+                    p_name = row.get("name")
+                    if not p_name: continue
+                    
+                    p_id = row.get("id")
+                    if p_id is None: continue
+                    
+                    price = float(row.get("price", 0))
+                    stock = float(row.get("stock", 0))
+                    image_path = row.get("image_path", "")
+                    deleted = int(row.get("deleted", 0))
+                    
+                    conn.execute(
+                        """
+                        INSERT INTO products (id, name, price, stock, image_path, deleted)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """, (p_id, p_name, price, stock, image_path, deleted)
+                    )
+                    pulled_count += 1
+                    
+            return True, f"Pulled {pulled_count} product(s)."
         except Exception as e:
-            return False, str(e)
+            logger.error("pull_all_products error: %s", str(e))
+            return False, f"Pull error: {str(e)}"
 
     def push_inventory_to_supabase(self):
         try:
@@ -1776,7 +2007,7 @@ class DatabaseManager:
             if not supabase_url or not supabase_key:
                 return False, "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in environment."
 
-            endpoint = f"{supabase_url}/rest/v1/products?on_conflict=name"
+            endpoint = f"{supabase_url}/rest/v1/products"
             headers = {
                 "apikey": supabase_key,
                 "Authorization": f"Bearer {supabase_key}",
@@ -1784,15 +2015,75 @@ class DatabaseManager:
                 "Prefer": "resolution=merge-duplicates"
             }
             
-            local_products = self.get_all_products()
-            # get_all_products returns (name, price, stock)
-            payload_list = [{"name": p[0], "price": float(p[1]), "stock": float(p[2])} for p in local_products]
-            payload_bytes = json.dumps(payload_list).encode('utf-8')
+            # Step 1: Clear Supabase
+            try:
+                del_req = urllib.request.Request(f"{endpoint}?id=gt.0", headers=headers, method="DELETE")
+                with urllib.request.urlopen(del_req, timeout=12) as response:
+                    response.read()
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode('utf-8', errors='replace')
+                logger.error("Supabase DELETE HTTP Error: %s", err_body)
+                return False, f"Supabase Delete Error: {err_body}"
+
+            # Step 2: Push active local products
+            with self._connection() as conn:
+                local_products = conn.execute("SELECT id, name, price, stock, deleted FROM products WHERE deleted = 0").fetchall()
+                
+            payload_list = [
+                {
+                    "id": p[0],
+                    "name": p[1],
+                    "price": float(p[2]),
+                    "stock": float(p[3]),
+                    "deleted": bool(p[4])
+                }
+                for p in local_products
+            ]
+            if payload_list:
+                payload_bytes = json.dumps(payload_list).encode('utf-8')
+                req = urllib.request.Request(f"{endpoint}?on_conflict=id", data=payload_bytes, headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=12) as response:
+                        response.read() # Read response to ensure completion
+                except urllib.error.HTTPError as e:
+                    err_body = e.read().decode('utf-8', errors='replace')
+                    logger.error("Supabase POST HTTP Error: %s", err_body)
+                    return False, f"Supabase POST Error: {err_body}"
+                    
+            return True, "Local inventory successfully pushed to Cloud."
+        except Exception as e:
+            logger.error("push_inventory_to_supabase Exception: %s", str(e))
+            return False, str(e)
+
+    def _push_adjustment_to_cloud(self, product_name, quantity, adjustment_type, notes, timestamp):
+        try:
+            supabase_url = str(os.getenv("SUPABASE_URL", "")).strip().rstrip("/")
+            supabase_key = str(os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")).strip()
+            
+            if not supabase_url or not supabase_key:
+                return False, "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in environment."
+
+            endpoint = f"{supabase_url}/rest/v1/inventory_adjustments"
+            headers = {
+                "apikey": supabase_key,
+                "Authorization": f"Bearer {supabase_key}",
+                "Content-Type": "application/json",
+                "Prefer": "return=minimal"
+            }
+            
+            payload = {
+                "product_name": product_name,
+                "quantity": quantity,
+                "adjustment_type": adjustment_type,
+                "notes": notes,
+                "timestamp": timestamp
+            }
+            payload_bytes = json.dumps(payload).encode('utf-8')
             
             req = urllib.request.Request(endpoint, data=payload_bytes, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=12) as response:
-                response.read() # Read response to ensure completion
+                response.read()
                 
-            return True, "Local inventory successfully pushed to Cloud."
+            return True, ""
         except Exception as e:
             return False, str(e)

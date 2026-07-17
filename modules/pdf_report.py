@@ -15,7 +15,7 @@ def _draw_page_number(canvas, doc):
     canvas.drawRightString(doc.pagesize[0] - 40, 0.5 * inch, text)
     canvas.restoreState()
 
-def generate_sales_history_pdf(data, start_date, end_date):
+def generate_sales_history_pdf(data, start_date, end_date, adjustments_data=None):
     """
     Generates a PDF report for Sales History.
     Returns the absolute path to the generated PDF.
@@ -45,6 +45,23 @@ def generate_sales_history_pdf(data, start_date, end_date):
     subtitle_style.alignment = 1 # Center
     normal_style = styles['Normal']
     
+    wrap_style = ParagraphStyle(
+        'WrapStyle',
+        parent=styles['Normal'],
+        fontName='Helvetica',
+        fontSize=9,
+        leading=11
+    )
+    
+    wrap_style_adj = ParagraphStyle(
+        'WrapStyleAdj',
+        parent=styles['Normal'],
+        fontName='Helvetica-Oblique',
+        fontSize=9,
+        leading=11,
+        textColor=colors.HexColor("#c0392b")
+    )
+    
     elements = []
     
     # Header Information
@@ -62,61 +79,115 @@ def generate_sales_history_pdf(data, start_date, end_date):
     elements.append(Paragraph(f"<b>Generated:</b> {gen_time}", normal_style))
     elements.append(Spacer(1, 20))
     
-    # Table Data
-    # Columns: Time, ID, Items, Total, Seller, Method
-    table_data = [["Time", "Transaction ID", "Items", "Total (PHP)", "Seller", "Method"]]
+    # Combine Sales and Adjustments
+    combined_data = []
     
-    total_transactions = len(data)
+    # 1. Process Sales Data
     grand_total = 0.0
-    
+    sales_count = 0
     for row in data:
         try:
             val = float(row[3] or 0)
         except (TypeError, ValueError):
             val = 0.0
         grand_total += val
+        sales_count += 1
         
-        # Format row for display
+        # (Time, ID, Items, Total, Seller, Method)
+        combined_data.append({
+            "time": str(row[0]),
+            "id": str(row[1]),
+            "items": str(row[2]),
+            "total": f"{val:.2f}",
+            "seller": str(row[4]),
+            "method": str(row[5]),
+            "is_adj": False
+        })
+        
+    # 2. Process Adjustments Data
+    if adjustments_data:
+        for adj in adjustments_data:
+            product_name = str(adj[0])
+            qty = str(adj[1])
+            adj_type = str(adj[2])
+            notes = str(adj[3] or "")
+            tstamp = str(adj[4])
+            
+            combined_data.append({
+                "time": tstamp,
+                "id": f"ADJ-{adj_type}",
+                "items": product_name,
+                "total": f"-{qty}",
+                "seller": notes,
+                "method": "Adjustment",
+                "is_adj": True
+            })
+            
+    # Sort chronologically (descending)
+    combined_data.sort(key=lambda x: x["time"], reverse=True)
+
+    # Table Data
+    # Columns: Time, Trans ID / Type, Items / Product, Total PHP / Qty, Seller / Notes, Method
+    table_data = [["Time", "Trans ID / Type", "Items / Product", "Total / Qty", "Seller / Notes", "Method"]]
+    
+    for row in combined_data:
         table_data.append([
-            str(row[0]),
-            str(row[1]),
-            str(row[2]),
-            f"{val:.2f}",
-            str(row[4]),
-            str(row[5])
+            str(row["time"]).replace("T", " ")[:19],
+            row["id"],
+            row["items"],
+            row["total"],
+            row["seller"],
+            row["method"]
         ])
         
     # Table Styling
-    # Rebalanced for A4 width (approx 515 pts available with 40pt margins)
-    col_widths = [95, 150, 40, 70, 110, 50]
+    # Removed fixed col_widths to emulate table-layout: auto
+    # Enforcing rowHeights=40 for min-height: 40px
+    t = Table(table_data, repeatRows=1, rowHeights=40)
     
-    t = Table(table_data, colWidths=col_widths, repeatRows=1)
-    t.setStyle(TableStyle([
+    # Base styling
+    style_cmds = [
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#2c3e50")),
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
         ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
         ('FONTSIZE', (0, 0), (-1, 0), 10),
-        ('TOPPADDING', (0, 0), (-1, 0), 8),
-        ('BOTTOMPADDING', (0, 0), (-1, 0), 8),
-        ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor("#f8f9fa")),
-        ('TEXTCOLOR', (0, 1), (-1, -1), colors.black),
+        ('TOPPADDING', (0, 0), (-1, -1), 10),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 10),
+        ('LEFTPADDING', (0, 0), (-1, -1), 5),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 5),
         ('ALIGN', (0, 1), (-1, -1), 'LEFT'),
         ('ALIGN', (2, 1), (3, -1), 'RIGHT'), # Items and Total right aligned
         ('FONTNAME', (0, 1), (-1, -1), 'Helvetica'),
         ('FONTSIZE', (0, 1), (-1, -1), 9),
-        ('TOPPADDING', (0, 1), (-1, -1), 6),
-        ('BOTTOMPADDING', (0, 1), (-1, -1), 6),
         ('GRID', (0, 0), (-1, -1), 1, colors.HexColor("#bdc3c7")),
-        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor("#f2f2f2")])
-    ]))
+        ('LINEBELOW', (0, 0), (-1, -1), 1, colors.HexColor("#dddddd")),
+    ]
+    
+    # Alternate row colors and highlight adjustments
+    for i, row in enumerate(combined_data):
+        row_idx = i + 1
+        if row["is_adj"]:
+            bg_color = colors.HexColor("#ffeded") # Light red for adjustments
+            text_color = colors.HexColor("#c0392b") # Dark red text
+        else:
+            bg_color = colors.white if i % 2 == 0 else colors.HexColor("#f8f9fa")
+            text_color = colors.black
+            
+        style_cmds.append(('BACKGROUND', (0, row_idx), (-1, row_idx), bg_color))
+        style_cmds.append(('TEXTCOLOR', (0, row_idx), (-1, row_idx), text_color))
+        if row["is_adj"]:
+            style_cmds.append(('FONTNAME', (0, row_idx), (-1, row_idx), 'Helvetica-Oblique'))
+
+    t.setStyle(TableStyle(style_cmds))
     
     elements.append(t)
     elements.append(Spacer(1, 20))
     
     # Footer Totals
-    elements.append(Paragraph(f"<b>Total Transactions:</b> {total_transactions}", normal_style))
+    elements.append(Paragraph(f"<b>Total Sales Transactions:</b> {sales_count}", normal_style))
+    elements.append(Paragraph(f"<b>Total Inventory Adjustments:</b> {len(combined_data) - sales_count}", normal_style))
     elements.append(Paragraph(f"<b>Grand Total Sales:</b> PHP {grand_total:,.2f}", normal_style))
     
     # Build Document

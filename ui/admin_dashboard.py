@@ -12,6 +12,7 @@ from urllib.parse import quote
 from PIL import Image, ImageTk
 import logging
 import config
+from ui.components.popup_base import PopupBase
 from ui.virtual_keyboard import VirtualKeyboard
 from tkcalendar import DateEntry
 from modules.pdf_report import generate_sales_history_pdf
@@ -111,9 +112,20 @@ class AdminDashboard:
         self.ai = ai_engine
         if self.ai is None:
             raise ValueError("AdminDashboard requires a shared ai_engine instance.")
+        self.ai_engine = ai_engine
         
         self.root.configure(bg="#f4f6f9")
+        self.root.geometry(f"{config.SCREEN_MAIN_W}x{config.SCREEN_MAIN_H}")
         self.setup_ui()
+
+    def play_tap_sound(self):
+        # Placeholder for tap sound to prevent UI crashes
+        pass
+
+    def show_virtual_keyboard(self, entry_widget, mode="full"):
+        # Basic implementation to prevent UI crashes
+        entry_widget.focus_set()
+        logger.info(f"Virtual keyboard ({mode}) requested for {entry_widget}.")
 
     def _get_shared_keyboard(self):
         if not hasattr(self, "shared_vk") or not self.shared_vk.winfo_exists():
@@ -260,27 +272,18 @@ class AdminDashboard:
         self.logout_cb()
 
     def _show_custom_dialog(self, parent, title, message, color, button_style):
-        win = tk.Toplevel(parent)
-        win.configure(bg="white", highlightbackground=color, highlightthickness=2)
-        win.transient(parent)
-        win.overrideredirect(True)
-        win.attributes('-topmost', True)
+        win = PopupBase(parent, width=380)
         
-        parent.update_idletasks()
-        cw, ch = 380, 200
-        cx = parent.winfo_x() + (parent.winfo_width() - cw) // 2
-        cy = parent.winfo_y() + (parent.winfo_height() - ch) // 2
-        win.geometry(f"{cw}x{ch}+{cx}+{cy}")
-        
-        win.bind("<Escape>", lambda e: win.destroy())
-        
-        tk.Button(win, text="OK", command=win.destroy, bg=color, fg="white", font=("Segoe UI", 11, "bold"), relief="flat", padx=20, pady=5).pack(side=tk.BOTTOM, pady=15)
+        win.bind("<Escape>", lambda e: win.close())
         
         ttk.Label(win, text=title, font=("Segoe UI", 12, "bold"), background="white", foreground=color).pack(side=tk.TOP, pady=(15, 5))
         ttk.Label(win, text=message, background="white", wraplength=280).pack(side=tk.TOP, pady=5)
         
-        win.update_idletasks()
-        win.grab_set()
+        btn_f = tk.Frame(win, bg="white")
+        btn_f.pack(side=tk.BOTTOM, pady=15)
+        win.create_action_button(btn_f, "OK", command=win.close, style=button_style, padx=20, pady=5)
+        
+        win.center_and_show()
         win.wait_window()
 
     def show_custom_error(self, parent, title, message):
@@ -409,9 +412,12 @@ class AdminDashboard:
         
         action_bar = tk.Frame(panel, bg="#f4f6f9")
         action_bar.pack(fill=tk.X, pady=(0, 10))
-        ttk.Button(action_bar, text="+ ADD NEW PRODUCT", command=self.on_add_product, style="Primary.TButton", width=18).pack(side=tk.RIGHT)
-        ttk.Button(action_bar, text="⬆️ PUSH TO CLOUD", command=self.on_push_to_cloud, style="Primary.TButton", width=18).pack(side=tk.RIGHT, padx=5)
-        ttk.Button(action_bar, text="⬇️ PULL FROM CLOUD", command=self.on_sync_from_cloud, style="Primary.TButton", width=18).pack(side=tk.RIGHT)
+        
+        action_bar.columnconfigure(0, weight=1)
+        ttk.Button(action_bar, text="⬇️ PULL FROM CLOUD", command=self.on_sync_from_cloud, style="Primary.TButton", width=18).grid(row=0, column=1, padx=(5, 5))
+        ttk.Button(action_bar, text="⬆️ PUSH TO CLOUD", command=self.on_push_to_cloud, style="Primary.TButton", width=18).grid(row=0, column=2, padx=(5, 5))
+        ttk.Button(action_bar, text="ADJUST STOCK", command=self.on_adjust_stock, style="Primary.TButton", width=18).grid(row=0, column=3, padx=(5, 5))
+        ttk.Button(action_bar, text="+ ADD NEW PRODUCT", command=self.on_add_product, style="Primary.TButton", width=18).grid(row=0, column=4, padx=(5, 0))
         
         header_frame = tk.Frame(panel, bg="#f4f6f9")
         header_frame.pack(fill=tk.X, pady=(0, 10))
@@ -436,12 +442,91 @@ class AdminDashboard:
         self.refresh_inventory()
 
     def on_sync_from_cloud(self):
-        success, message = self.db.sync_inventory_from_supabase()
+        success, message = self.db.pull_all_products()
         if success:
             self.show_custom_info(self.root, "Pull Complete", message)
             self.refresh_inventory()
         else:
             self.show_custom_error(self.root, "Pull Failed", message)
+
+    def on_adjust_stock(self):
+        dialog = PopupBase(self.root, title="Adjust Stock", width=400)
+        
+        form_frame = tk.Frame(dialog, bg="white")
+        form_frame.pack(fill=tk.BOTH, expand=True, padx=40)
+        
+        # Get products for dropdown
+        products = [p[0] for p in self.db.get_all_products()]
+
+        # Product Name
+        ttk.Label(form_frame, text="Product Name", style="SubHeader.TLabel", background="white").pack(anchor="w")
+        product_cb = ttk.Combobox(form_frame, values=products, state="readonly", font=("Inter", 12))
+        product_cb.pack(fill=tk.X, pady=(0, 15))
+        if products:
+            product_cb.current(0)
+            
+        # Quantity
+        ttk.Label(form_frame, text="Quantity to Deduct (kg)", style="SubHeader.TLabel", background="white").pack(anchor="w")
+        qty_var = tk.StringVar()
+        qty_entry = ttk.Entry(form_frame, textvariable=qty_var, font=("Inter", 12))
+        qty_entry.pack(fill=tk.X, pady=(0, 15))
+        
+        # Adjustment Type
+        ttk.Label(form_frame, text="Adjustment Type", style="SubHeader.TLabel", background="white").pack(anchor="w")
+        types = ["Spoilage", "Breakage", "Theft", "Correction"]
+        type_cb = ttk.Combobox(form_frame, values=types, state="readonly", font=("Inter", 12))
+        type_cb.pack(fill=tk.X, pady=(0, 15))
+        type_cb.current(0)
+        
+        # Notes
+        ttk.Label(form_frame, text="Notes", style="SubHeader.TLabel", background="white").pack(anchor="w")
+        notes_var = tk.StringVar()
+        notes_entry = ttk.Entry(form_frame, textvariable=notes_var, font=("Inter", 12))
+        notes_entry.pack(fill=tk.X, pady=(0, 25))
+
+        def on_submit():
+            product = product_cb.get()
+            type_val = type_cb.get()
+            notes_val = notes_var.get()
+            
+            if not product:
+                self.show_custom_error(dialog, "Error", "Please select a product.")
+                return
+                
+            try:
+                qty_val = float(qty_var.get())
+                if qty_val <= 0:
+                    raise ValueError("Quantity must be greater than zero.")
+            except ValueError:
+                self.show_custom_error(dialog, "Error", "Please enter a valid positive number for quantity.")
+                return
+                
+            # Current stock validation
+            current_stock = 0.0
+            for p in self.db.get_all_products():
+                if p[0] == product:
+                    current_stock = float(p[2])
+                    break
+                    
+            if qty_val > current_stock:
+                self.show_custom_error(dialog, "Error", f"Cannot deduct {qty_val}kg. Current stock is {current_stock}kg.")
+                return
+
+            success, msg = self.db.record_inventory_adjustment(product, qty_val, type_val, notes_val)
+            if success:
+                self.show_custom_info(self.root, "Success", msg)
+                self.refresh_inventory()
+                close_dialog()
+            else:
+                self.show_custom_error(dialog, "Error", msg)
+
+        frame_btns = tk.Frame(dialog, bg="white")
+        frame_btns.pack(pady=15)
+        dialog.create_action_button(frame_btns, "Submit", command=on_submit, style="Primary.TButton", side=tk.LEFT, padx=5)
+        dialog.create_action_button(frame_btns, "Cancel", command=dialog.close, style="Secondary.TButton", side=tk.LEFT, padx=5)
+
+        dialog.center_and_show()
+
 
     def on_push_to_cloud(self):
         success, message = self.db.push_inventory_to_supabase()
@@ -1223,6 +1308,14 @@ class AdminDashboard:
         ttk.Button(bar, text="EXPORT PDF", style="Secondary.TButton", command=self.export_history_pdf).pack(side=tk.RIGHT, padx=(10, 0))
         ttk.Button(bar, text="REFRESH DATA", style="Secondary.TButton", command=self.refresh_history).pack(side=tk.RIGHT, padx=(10, 0))
         
+        sync_frame = tk.Frame(panel, bg="#f4f6f9")
+        sync_frame.pack(fill=tk.X, pady=(0, 10))
+        sync_frame.columnconfigure(0, weight=1)
+        self.adj_sync_status_lbl = ttk.Label(sync_frame, text="", style="Body.TLabel", background="#f4f6f9", foreground=config.THEME_COLOR)
+        self.adj_sync_status_lbl.grid(row=0, column=0, padx=10, sticky="e")
+        ttk.Button(sync_frame, text="⬇️ PULL ADJUSTMENTS", command=self.on_pull_adjustments, style="Primary.TButton", width=22).grid(row=0, column=1, padx=(5, 5))
+        ttk.Button(sync_frame, text="⬆️ PUSH ADJUSTMENTS", command=self.on_push_adjustments, style="Primary.TButton", width=22).grid(row=0, column=2, padx=(5, 0))
+        
         cols = ("Time", "ID", "Items", "Total", "Seller", "Method")
         col_widths = {"Time": 160, "ID": 120, "Items": 60, "Total": 100, "Seller": 150, "Method": 100}
         self.hist_tree = ttk.Treeview(panel, columns=cols, show="headings")
@@ -1236,6 +1329,7 @@ class AdminDashboard:
                                      font=("Segoe UI", 10, "bold"))
         self.hist_tree.tag_configure("row_even", background="#f8f9fa")
         self.hist_tree.tag_configure("row_odd",  background="white")
+        self.hist_tree.tag_configure("row_adjustment", foreground="red")
         
         sb = ttk.Scrollbar(panel, orient="vertical", command=self.hist_tree.yview)
         self.hist_tree.configure(yscrollcommand=sb.set)
@@ -1246,18 +1340,71 @@ class AdminDashboard:
         self.hist_tree.bind("<Double-1>", self.view_selected_receipt)
         self.refresh_history()
 
+    def on_push_adjustments(self):
+        self.adj_sync_status_lbl.config(text="Pushing...", foreground="black")
+        self.root.update_idletasks()
+        success, msg = self.db.push_all_adjustments()
+        if success:
+            self.adj_sync_status_lbl.config(text="Push Complete", foreground=config.SUCCESS_COLOR)
+        else:
+            self.adj_sync_status_lbl.config(text=f"Push Failed: {msg}", foreground=config.DANGER_COLOR)
+
+    def on_pull_adjustments(self):
+        self.adj_sync_status_lbl.config(text="Pulling...", foreground="black")
+        self.root.update_idletasks()
+        success, msg = self.db.pull_all_adjustments()
+        if success:
+            self.adj_sync_status_lbl.config(text="Pull Complete", foreground=config.SUCCESS_COLOR)
+            self.refresh_history()
+            self.refresh_inventory()
+        else:
+            self.adj_sync_status_lbl.config(text=f"Pull Failed: {msg}", foreground=config.DANGER_COLOR)
+
     def refresh_history(self):
         for i in self.hist_tree.get_children():
             self.hist_tree.delete(i)
         start_date = self.start_date_var.get().strip() or None
         end_date = self.end_date_var.get().strip() or None
-        data = self.db.get_history_grouped(start_date=start_date, end_date=end_date)
-        self._current_history_data = data
-        if not data:
+        
+        # 1. Fetch sales
+        sales_data = self.db.get_history_grouped(start_date=start_date, end_date=end_date)
+        
+        # 2. Fetch adjustments and filter by date
+        all_adj = self.db.get_all_inventory_adjustments()
+        filtered_adj = []
+        for adj in all_adj:
+            # adj: (product_name, quantity, adjustment_type, notes, timestamp)
+            tstamp = self.db.format_iso_date(adj[4])
+            tdate = tstamp[:10] if len(tstamp) >= 10 else ""
+            if start_date and tdate < start_date: continue
+            if end_date and tdate > end_date: continue
+            
+            # Format as (Time, ID, Items, Total, Seller, Method)
+            formatted_adj = (
+                tstamp, 
+                f"ADJ-{adj[2]}", 
+                adj[0], 
+                f"-{adj[1]:.2f}", 
+                adj[3] or "", 
+                "Adjustment"
+            )
+            filtered_adj.append(formatted_adj)
+            
+        # 3. Combine and sort
+        # We append a boolean 'is_adj' to keep track of type during rendering
+        combined_data = [(*row, False) for row in sales_data] + [(*row, True) for row in filtered_adj]
+        combined_data.sort(key=lambda x: x[0], reverse=True) # Sort descending by time
+        
+        self._current_history_data = sales_data # keep sales data for old pdf logic, we will fetch adj separately in export
+        
+        if not combined_data:
             return
 
         daily_totals = {}
-        for row in data:
+        for row in combined_data:
+            is_adj = row[-1]
+            if is_adj: continue # Don't add adjustments to daily gross sales total
+            
             try:
                 row_date = str(row[0])[:10]
             except Exception:
@@ -1271,32 +1418,38 @@ class AdminDashboard:
 
         current_date = None
         row_index = 0
-        for row in data:
-            # row[0] is a timestamp string like "2026-03-08 14:22:01"
+        for row in combined_data:
+            is_adj = row[-1]
+            display_row = row[:-1]
+            
             try:
-                row_date = str(row[0])[:10]
+                row_date = str(display_row[0])[:10]
             except Exception:
                 row_date = ""
 
             if row_date != current_date:
                 current_date = row_date
                 day_total = daily_totals.get(row_date, 0.0)
-                # Insert a styled date separator spanning all columns
                 self.hist_tree.insert("", "end",
                                       values=(f"  ──  {row_date}  ──", "", "", f"₱ {day_total:.2f}", "", ""),
                                       tags=("day_header",))
-                row_index = 0  # reset alternating colour after each header
+                row_index = 0
 
-            tag = "row_even" if row_index % 2 == 0 else "row_odd"
-            self.hist_tree.insert("", "end", values=row, tags=(tag,))
+            if is_adj:
+                tag = "row_adjustment"
+            else:
+                tag = "row_even" if row_index % 2 == 0 else "row_odd"
+                
+            self.hist_tree.insert("", "end", values=display_row, tags=(tag,))
             row_index += 1
 
     def view_selected_receipt(self, event=None):
         if event:
             item_id = self.hist_tree.identify_row(event.y)
             if not item_id: return
-            # Skip day-header separator rows
-            if "day_header" in self.hist_tree.item(item_id, "tags"):
+            # Skip day-header separator rows and adjustment rows
+            tags = self.hist_tree.item(item_id, "tags")
+            if "day_header" in tags or "row_adjustment" in tags:
                 return
             self.hist_tree.selection_set(item_id)
             
@@ -1315,25 +1468,8 @@ class AdminDashboard:
         details = self.db.get_transaction_details(t_id)
         if not details: return
         
-        dialog = tk.Toplevel(self.root)
-        dialog.configure(bg="white", highlightbackground="#bdc3c7", highlightthickness=2)
-        dialog.transient(self.root)
-        dialog.overrideredirect(True)
-        dialog.attributes('-topmost', True)
-        
-        dw, dh = 500, 450
-        sw = config.SCREEN_MAIN_W
-        sh = config.SCREEN_MAIN_H
-        dx = (sw - dw) // 2
-        dy = (sh - dh) // 2
-        dialog.geometry(f"{dw}x{dh}+{dx}+{dy}")
-        
-        top_bar = tk.Frame(dialog, bg="white")
-        top_bar.pack(fill=tk.X, padx=10, pady=(10, 0))
-        
-        ttk.Label(top_bar, text=f"Receipt: {t_id}", font=("Segoe UI", 12, "bold"), background="white").pack(side=tk.LEFT)
-        close_btn = tk.Button(top_bar, text="✖", font=("Segoe UI", 12), bg="#e74c3c", fg="white", relief="flat", command=dialog.destroy, width=3)
-        close_btn.pack(side=tk.RIGHT)
+        dialog = PopupBase(self.root, title=f"Receipt: {t_id}")
+
         
         ttk.Label(dialog, text=f"Date: {time_str}", background="white").pack(pady=(5, 2))
         ttk.Label(
@@ -1363,8 +1499,7 @@ class AdminDashboard:
         
         ttk.Button(dialog, text="Close", command=dialog.destroy, style="Secondary.TButton").pack(pady=15)
 
-        dialog.update_idletasks()
-        dialog.grab_set()
+        dialog.center_and_show()
 
     def export_history_pdf(self):
         if not hasattr(self, '_current_history_data') or not self._current_history_data:
@@ -1375,7 +1510,8 @@ class AdminDashboard:
         end_date = self.end_date_var.get().strip()
         
         try:
-            filepath = generate_sales_history_pdf(self._current_history_data, start_date, end_date)
+            adj_data = self.db.get_all_inventory_adjustments()
+            filepath = generate_sales_history_pdf(self._current_history_data, start_date, end_date, adjustments_data=adj_data)
             msg = "Sales report exported successfully.\n\nSaved to the Reports folder."
             self.show_custom_info(self.root, "✔ Export Successful", msg)
             logger.info(f"Sales report generated at: {filepath}")

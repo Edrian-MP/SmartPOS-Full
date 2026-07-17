@@ -1,0 +1,47 @@
+[1mdiff --git a/README.md b/README.md[m
+[1mnew file mode 100644[m
+[1mindex 0000000..f78207f[m
+[1m--- /dev/null[m
+[1m+++ b/README.md[m
+[36m@@ -0,0 +1,41 @@[m
+[32m+[m[32m# SmartPOS: Inventory System and POS with Smart Weighing Scale[m
+[32m+[m
+[32m+[m[32m**Final Defense Version**[m
+[32m+[m
+[32m+[m[32mThis repository contains the complete source code and documentation for the "Inventory System and POS with Smart Weighing Scale for Fresh Produce," developed as a final thesis project. The system is designed to provide a robust, hybrid architecture that prioritizes operational reliability through offline-first local storage, while offering modern, cloud-based administration.[m
+[32m+[m
+[32m+[m[32m---[m
+[32m+[m
+[32m+[m[32m## 🛠 Project Overview[m
+[32m+[m[32mThe SmartPOS system is a hardware-integrated Point of Sale solution tailored for fresh produce retail. It addresses the unique challenges of inventory management by combining:[m
+[32m+[m[32m* **Local SQLite Database:** Ensures the POS remains fully functional for sales processing even during internet outages.[m
+[32m+[m[32m* **Supabase Cloud Sync:** Provides a centralized, remote-access hub for updating product prices and inventory data in real-time across multiple stations.[m
+[32m+[m[32m* **Hardware Integration:** Compatible with smart weighing scales for automated produce pricing and inventory tracking.[m
+[32m+[m
+[32m+[m[32m## 🚀 Key Features[m
+[32m+[m[32m* **Offline-First Transactions:** Local SQLite storage for high-speed, reliable sales processing.[m
+[32m+[m[32m* **Remote Admin Panel:** Manage products, prices, and inventory remotely via the Supabase Table Editor.[m
+[32m+[m[32m* **Cloud Catalog Sync:** One-tap "SYNC CLOUD" functionality to pull the latest pricing and catalog updates from the cloud to the local kiosk.[m
+[32m+[m[32m* **Standardized UI:** A streamlined, professional interface designed for intuitive use by retail staff.[m
+[32m+[m
+[32m+[m[32m## 🏗 System Architecture[m
+[32m+[m[32mThe system utilizes a decoupled architecture where local POS operations are physically separated from administrative updates, ensuring system stability while providing the flexibility of remote management.[m
+[32m+[m
+[32m+[m
+[32m+[m
+[32m+[m[32m## 📋 How to Run[m
+[32m+[m[32m1. **Clone the repository:** `git clone https://github.com/YOUR_USERNAME/SmartPOS-Project.git`[m
+[32m+[m[32m2. **Install dependencies:** `pip install -r requirements.txt`[m
+[32m+[m[32m3. **Configure Environment:** Create a `.env.supabase` file in the root directory and add your Supabase project credentials (URL and API Key).[m
+[32m+[m[32m4. **Initialize Database:** Run the application for the first time to generate the local SQLite database.[m
+[32m+[m[32m5. **Launch:** Run the `main.py` entry point.[m
+[32m+[m
+[32m+[m[32m## 📂 Project Structure[m
+[32m+[m[32m* `/ui`: Contains the Kiosk graphical interface (Admin Dashboard, POS screen).[m
+[32m+[m[32m* `/modules`: Core business logic, including `db_manager.py` (database and sync operations).[m
+[32m+[m[32m* `/data`: SQLite database file and local logs.[m
+[32m+[m[32m* `/docs`: Technical documentation and setup guides for the panel defense.[m
+[32m+[m
+[32m+[m[32m---[m
+[32m+[m[32m*Developed by Edrian Monforte Patulot*[m
+[32m+[m[32m*Thesis Project | Final Defense - 2026*[m

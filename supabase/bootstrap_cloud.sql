@@ -41,6 +41,22 @@ create table if not exists public.smartpos_sync_events (
   created_at timestamptz not null default now()
 );
 
+create policy "Allow read for owner on smartpos_sync_events" on public.smartpos_sync_events for select using (true);
+
+-- 6) Inventory Adjustments Table ---------------------------------------------
+create table if not exists public.inventory_adjustments (
+  id bigserial primary key,
+  product_name text not null,
+  quantity numeric not null,
+  adjustment_type text not null,
+  notes text,
+  timestamp text not null,
+  created_at timestamptz not null default now()
+);
+
+-- Note: In a real system, you might want RLS policies here as well, 
+-- but for now we create the table to support the sync function.
+
 create unique index if not exists ux_smartpos_sync_events_sync_event_id
   on public.smartpos_sync_events(sync_event_id);
 

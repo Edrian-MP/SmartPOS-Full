@@ -16,6 +16,7 @@ import threading
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import config
+from ui.components.popup_base import PopupBase
 from ui.price_inquiry import PriceInquiryWindow 
 from modules.checkout_service import CheckoutService
 
@@ -1235,30 +1236,10 @@ class SellerPOS:
         }
         header_color = color_map.get(level, config.WARNING_COLOR)
 
-        popup = tk.Toplevel(self.root)
-        popup.overrideredirect(True)
-        popup.attributes('-topmost', True)
-        popup.transient(self.root)
-
-        w, h = 430, 210
-        popup.geometry(f"{w}x{h}+{(config.SCREEN_MAIN_W-w)//2}+{(config.SCREEN_MAIN_H-h)//2}")
-        popup.configure(bg=config.THEME_COLOR)
-
-        inner = tk.Frame(popup, bg="white")
-        inner.pack(fill=tk.BOTH, expand=True, padx=3, pady=3)
-
-        header = tk.Frame(inner, bg=header_color, pady=14)
-        header.pack(fill=tk.X)
-        tk.Label(
-            header,
-            text=title,
-            font=("Segoe UI", 14, "bold"),
-            bg=header_color,
-            fg="white"
-        ).pack()
+        popup = PopupBase(self.root, title=title, color=header_color, width=430, height=210)
 
         tk.Label(
-            inner,
+            popup,
             text=message,
             font=("Segoe UI", 12),
             bg="white",
@@ -1267,20 +1248,11 @@ class SellerPOS:
             justify="center"
         ).pack(expand=True, pady=10)
 
-        tk.Button(
-            inner,
-            text="OK",
-            font=("Segoe UI", 12, "bold"),
-            bg=header_color,
-            fg="white",
-            relief="flat",
-            activebackground=header_color,
-            padx=24,
-            pady=8,
-            command=popup.destroy
-        ).pack(pady=(0, 14))
+        btn_f = tk.Frame(popup, bg="white")
+        btn_f.pack(pady=(0, 14))
+        popup.create_action_button(btn_f, "OK", command=popup.close, style="Primary.TButton", side=tk.TOP, padx=24, pady=8)
 
-        popup.grab_set()
+        popup.center_and_show()
 
     def _notify_cashier(self, message, level="info"):
         color_map = {
@@ -1388,31 +1360,11 @@ class SellerPOS:
         if not self.cart: return
         total = sum(i['total'] for i in self.cart)
 
-        pay_win = tk.Toplevel(self.root)
-        pay_win.overrideredirect(True)
-        pay_win.attributes('-topmost', True)
-        pay_win.transient(self.root)
+        pay_win = PopupBase(self.root, title="PAYMENT PROCESSING", color=config.THEME_COLOR, width=640, height=660)
 
-        w, h = 640, 660
-        sw, sh = config.SCREEN_MAIN_W, config.SCREEN_MAIN_H
-        pay_win.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
-        # Dark border like GCash verify dialog
-        pay_win.configure(bg=config.THEME_COLOR)
-
-        # Inner content — 3px inset shows the dark border on all sides
+        # Inner content
         pay_inner = tk.Frame(pay_win, bg="#f4f6f9")
-        pay_inner.pack(fill=tk.BOTH, expand=True, padx=3, pady=3)
-
-        # ── Header bar ───────────────────────────────────────────────────
-        header = tk.Frame(pay_inner, bg=config.THEME_COLOR, pady=14, padx=20)
-        header.pack(fill=tk.X)
-
-        tk.Label(header, text="PAYMENT PROCESSING", font=("Segoe UI", 15, "bold"),
-                 bg=config.THEME_COLOR, fg="white").pack(side=tk.LEFT)
-
-        tk.Button(header, text="✖  CANCEL", font=("Segoe UI", 11, "bold"),
-                  bg=config.DANGER_COLOR, fg="white", relief="flat", padx=12, pady=4,
-                  activebackground="#e74c3c", command=pay_win.destroy).pack(side=tk.RIGHT)
+        pay_inner.pack(fill=tk.BOTH, expand=True)
 
         # ── Amount badge ─────────────────────────────────────────────────
         amt_row = tk.Frame(pay_inner, bg="#f4f6f9", pady=14)
@@ -1475,12 +1427,12 @@ class SellerPOS:
                     self.change_var.set(f"₱ {change:.2f}")
                     self._change_lbl.config(fg=config.SUCCESS_COLOR)
                     if self.btn_confirm:
-                        self.btn_confirm.config(state="normal", bg=config.SUCCESS_COLOR)
+                        self.btn_confirm.config(state="normal")
                 else:
                     self.change_var.set("—")
                     self._change_lbl.config(fg="#bdc3c7")
                     if self.btn_confirm:
-                        self.btn_confirm.config(state="disabled", bg="#bdc3c7")
+                        self.btn_confirm.config(state="disabled")
             except Exception:
                 self.cash_var.set("Error")
 
@@ -1522,73 +1474,37 @@ class SellerPOS:
             if hasattr(self.root, 'customer_display'):
                 self.root.customer_display.show_qr(amount=total)
 
-            # Custom styled GCash verification dialog
-            verify_win = tk.Toplevel(pay_win)
-            verify_win.overrideredirect(True)
-            verify_win.attributes('-topmost', True)
-            vw, vh = 480, 280
-            verify_win.geometry(f"{vw}x{vh}+{(sw-vw)//2}+{(sh-vh)//2}")
-            # Border: highlightthickness on the window gives a visible outline
-            verify_win.configure(bg=config.THEME_COLOR,
-                                 highlightbackground=config.THEME_COLOR,
-                                 highlightthickness=3)
+            verify_win = PopupBase(pay_win, title="GCash Payment Verification", color="#00a651", width=480, height=280)
 
-            # Inner content sits inside a 3-px inset so the border shows on all sides
-            inner = tk.Frame(verify_win, bg="white")
-            inner.pack(fill=tk.BOTH, expand=True, padx=3, pady=3)
-
-            vheader = tk.Frame(inner, bg="#00a651", pady=16)
-            vheader.pack(fill=tk.X)
-            tk.Label(vheader, text="GCash Payment Verification",
-                     font=("Segoe UI", 14, "bold"), bg="#00a651", fg="white").pack()
-
-            tk.Label(inner,
+            tk.Label(verify_win,
                      text="Did you receive the GCash\npayment successfully?",
                      font=("Segoe UI", 15), bg="white", fg=config.THEME_COLOR,
                      justify="center").pack(expand=True)
 
-            btn_row = tk.Frame(inner, bg="white", padx=30, pady=14)
+            btn_row = tk.Frame(verify_win, bg="white", padx=30, pady=14)
             btn_row.pack(fill=tk.X)
-            btn_row.columnconfigure(0, weight=1)
-            btn_row.columnconfigure(1, weight=1)
 
             def _confirm():
-                verify_win.destroy()
+                verify_win.close()
                 self.finalize(total, None, "GCash")
-                pay_win.destroy()
+                pay_win.close()
 
             def _deny():
-                verify_win.destroy()
+                verify_win.close()
                 if hasattr(self.root, 'customer_display'):
                     self.root.customer_display.hide_qr()
 
-            tk.Button(btn_row, text="✔  YES, RECEIVED",
-                      font=("Segoe UI", 13, "bold"),
-                      bg="#00a651", fg="white", relief="flat",
-                      activebackground="#009944", pady=10,
-                      command=_confirm).grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-            tk.Button(btn_row, text="✖  NOT YET",
-                      font=("Segoe UI", 13, "bold"),
-                      bg=config.DANGER_COLOR, fg="white", relief="flat",
-                      activebackground="#e74c3c", pady=10,
-                      command=_deny).grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+            verify_win.create_action_button(btn_row, "✔  YES, RECEIVED", style="Primary.TButton", command=_confirm, side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+            verify_win.create_action_button(btn_row, "✖  NOT YET", style="Danger.TButton", command=_deny, side=tk.RIGHT, fill=tk.X, expand=True, padx=5)
 
-            verify_win.grab_set()
+            verify_win.center_and_show()
 
-        self.btn_confirm = tk.Button(bot, text="✔  CONFIRM CASH PAYMENT",
-                                     font=("Segoe UI", 14, "bold"),
-                                     bg="#bdc3c7", fg="white", relief="flat",
-                                     state="disabled", pady=12,
-                                     command=do_pay_cash)
-        self.btn_confirm.pack(fill=tk.X, pady=(0, 8))
+        self.btn_confirm = pay_win.create_action_button(bot, "✔  CONFIRM CASH PAYMENT", style="Primary.TButton", command=do_pay_cash, side=tk.TOP, fill=tk.X, pady=(0, 8))
+        self.btn_confirm.config(state="disabled")
 
-        tk.Button(bot, text="📱  PAY VIA GCASH / QR",
-                  font=("Segoe UI", 13, "bold"),
-                  bg=config.ACCENT_COLOR, fg="white", relief="flat",
-                  pady=10, activebackground="#2980b9",
-                  command=do_pay_qr).pack(fill=tk.X)
+        self.btn_qr = pay_win.create_action_button(bot, "📱  PAY VIA GCASH", style="Secondary.TButton", command=do_pay_qr, side=tk.TOP, fill=tk.X)
 
-        pay_win.grab_set()
+        pay_win.center_and_show()
 
     def show_success_popup(self, t_id, print_ok=True, print_message="Receipt printed successfully."):
         popup = tk.Toplevel(self.root)
