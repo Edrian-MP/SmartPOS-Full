@@ -1542,3 +1542,20 @@
 2026-07-09 18:49:58,983 level=INFO module=modules.checkout_service message=Print retry worker started interval=15s
 2026-07-09 18:49:58,984 level=INFO module=__main__ message=Startup health checks passed.
 2026-07-09 18:49:58,985 level=INFO module=__main__ message=Startup cloud sync replay: Synced 0 record(s).
+2026-07-09 18:55:29,054 level=INFO module=modules.checkout_service message=Print retry worker stopped
+2026-07-09 18:55:29,155 level=INFO module=modules.cloud_sync message=Cloud sync worker stopped.
+2026-07-10 15:47:13,561 level=INFO module=__main__ message=Started local cloud receiver on 127.0.0.1:8080
+2026-07-10 15:47:13,563 level=INFO module=modules.cloud_sync message=Cloud sync worker started endpoint=http://127.0.0.1:8080/sync
+2026-07-10 15:47:13,567 level=INFO module=drivers.camera_driver message=Using stable /dev/v4l/by-id discovery order: [0, 4, 2]
+2026-07-10 15:47:14,360 level=INFO module=drivers.camera_driver message=Found Camera at Port 0
+2026-07-10 15:47:15,109 level=INFO module=drivers.camera_driver message=Found Camera at Port 4
+2026-07-10 15:47:15,858 level=INFO module=drivers.camera_driver message=Found Camera at Port 2
+2026-07-10 15:47:15,858 level=INFO module=drivers.camera_driver message=Applied fixed camera port order: [4, 0, 2]
+2026-07-10 15:47:17,583 level=INFO module=modules.ai_engine message=Successfully loaded Keras MobileNetV2 feature extractor from imagenet-online.
+2026-07-10 15:47:17,646 level=INFO module=modules.ai_engine message=AI engine ready (extractor=imagenet-online, profiles=906, knn_trained=True)
+2026-07-10 15:47:19,661 level=INFO module=modules.checkout_service message=Print retry worker started interval=15s
+2026-07-10 15:47:19,669 level=INFO module=__main__ message=Startup health checks passed.
+2026-07-10 15:47:19,670 level=INFO module=__main__ message=Startup cloud sync replay: Synced 0 record(s).
+2026-07-10 15:52:33,092 level=INFO module=ui.admin_dashboard message=Sales report generated at: /home/groupnine/SmartPOS_FinalDefense/Reports/Sales_Report_2026-07-10_15-52-30.pdf
+2026-07-10 15:53:27,809 level=INFO module=modules.checkout_service message=Print retry worker stopped
+2026-07-10 15:53:28,747 level=INFO module=modules.cloud_sync message=Cloud sync worker stopped.
