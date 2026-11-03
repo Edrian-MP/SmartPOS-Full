@@ -1694,6 +1694,9 @@ class SellerPOS:
                 daemon=True,
             ).start()
 
+        if hasattr(self.root, 'cloud_sync') and self.root.cloud_sync:
+            threading.Thread(target=self.root.cloud_sync.sync_now, daemon=True).start()
+
         self.cart = []; self.refresh_cart_tree(); self.update_total_label()
         # Clear selection so update_loop doesn't send price_per_kg > 0 and kill the Thank You screen
         self.current_product = None

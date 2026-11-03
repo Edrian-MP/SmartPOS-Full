@@ -712,6 +712,23 @@ class DatabaseManager:
                 ).fetchall()
             ]
 
+    def _get_pending_sales_weight(self, conn, product_name):
+        norm_target = self._normalize_product_key(product_name)
+        rows = conn.execute(
+            """
+            SELECT payload_json FROM sync_queue
+            WHERE status IN ('pending', 'failed') AND entity_type = 'sales_transaction'
+            """
+        ).fetchall()
+        total_pending = 0.0
+        for (payload_json,) in rows:
+            payload = self._safe_json_loads(payload_json)
+            for item in payload.get("items", []):
+                item_name = self._normalize_product_key(item.get("product_name"))
+                if item_name == norm_target:
+                    total_pending += self._safe_float(item.get("weight"), 0.0)
+        return total_pending
+
     def set_cloud_stock(self, product_name, stock):
         normalized_name = self._normalize_product_name(product_name)
         normalized_stock = self._safe_float(stock, -1)
@@ -719,13 +736,15 @@ class DatabaseManager:
             return False
 
         with self._transaction() as conn:
+            pending_weight = self._get_pending_sales_weight(conn, normalized_name)
+            effective_stock = max(0.0, normalized_stock - pending_weight)
             result = conn.execute(
                 """
                 UPDATE products
                 SET cloud_stock=?
                 WHERE LOWER(TRIM(name))=LOWER(TRIM(?)) AND deleted=0
                 """,
-                (normalized_stock, normalized_name),
+                (round(effective_stock, 4), normalized_name),
             )
         return result.rowcount == 1
 
@@ -1276,7 +1295,7 @@ class DatabaseManager:
             for item in normalized_items:
                 product_row = conn.execute(
                     """
-                    SELECT name, price, stock
+                    SELECT name, price, stock, cloud_stock
                     FROM products
                     WHERE LOWER(TRIM(name))=? AND deleted = 0
                     LIMIT 1
@@ -1289,7 +1308,12 @@ class DatabaseManager:
 
                 canonical_name = str(product_row[0])
                 unit_price = self._safe_float(product_row[1], -1)
-                available_stock = self._safe_float(product_row[2], 0.0)
+                local_stock = self._safe_float(product_row[2], 0.0)
+                raw_cloud_stock = product_row[3]
+                has_cloud_stock = raw_cloud_stock is not None
+                cloud_stock_val = self._safe_float(raw_cloud_stock, 0.0) if has_cloud_stock else 0.0
+                # Use cloud computed stock when available; fall back to local stock.
+                available_stock = cloud_stock_val if has_cloud_stock else local_stock
                 line_weight = self._safe_float(item["weight"], 0.0)
 
                 if unit_price < 0:
@@ -1311,15 +1335,29 @@ class DatabaseManager:
                     )
                 line_total = expected_total
 
-                update_result = conn.execute(
-                    """
-                    UPDATE products
-                    SET stock = stock - ?
-                    WHERE LOWER(TRIM(name))=?
-                      AND stock >= ?
-                    """,
-                    (line_weight, item["name_key"], line_weight),
-                )
+                if has_cloud_stock:
+                    # Deduct from cloud_stock (authoritative). Keep local stock
+                    # non-negative by clamping it to MAX(0, stock - weight).
+                    update_result = conn.execute(
+                        """
+                        UPDATE products
+                        SET cloud_stock = cloud_stock - ?,
+                            stock = MAX(0, stock - ?)
+                        WHERE LOWER(TRIM(name))=?
+                          AND cloud_stock >= ?
+                        """,
+                        (line_weight, line_weight, item["name_key"], line_weight),
+                    )
+                else:
+                    update_result = conn.execute(
+                        """
+                        UPDATE products
+                        SET stock = stock - ?
+                        WHERE LOWER(TRIM(name))=?
+                          AND stock >= ?
+                        """,
+                        (line_weight, item["name_key"], line_weight),
+                    )
                 if update_result.rowcount != 1:
                     raise ValueError(f"Insufficient stock for {canonical_name}.")
 

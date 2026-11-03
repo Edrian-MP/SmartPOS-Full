@@ -327,7 +327,7 @@ class SmartPOSApp:
                 checkout_service=self.checkout_service,
             )
 
-    def _on_product_change(self, _record):
+    def _on_product_change(self, _record=None):
         self._product_change_queue.put(True)
 
     def _drain_product_change_queue(self):

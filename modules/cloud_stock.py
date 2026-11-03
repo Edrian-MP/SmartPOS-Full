@@ -51,7 +51,10 @@ class SupabaseStockWorker:
             try:
                 changed = await self._refresh(client)
                 if changed and self.on_refresh:
-                    self.on_refresh()
+                    try:
+                        self.on_refresh()
+                    except TypeError:
+                        self.on_refresh(None)
             except Exception as refresh_error:
                 logger.warning("Supabase computed stock refresh failed: %s", refresh_error)
 
