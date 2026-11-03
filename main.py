@@ -5,6 +5,7 @@ import os
 import socket
 import subprocess
 import threading
+import queue
 import config
 from urllib.parse import urlparse
 from modules.logging_setup import configure_logging
@@ -17,6 +18,9 @@ from ui.customer_display import CustomerDisplay
 from modules.ai_engine import AIEngine
 from modules.db_manager import DatabaseManager
 from modules.cloud_sync import CloudSyncWorker
+from modules.realtime_products import SupabaseProductsListener
+from modules.realtime_adjustments import SupabaseAdjustmentsListener
+from modules.cloud_stock import SupabaseStockWorker
 from drivers.camera_driver import CameraSystem
 from drivers.scale_driver import SmartScale
 from drivers.printer_driver import InvoicePrinter
@@ -64,6 +68,11 @@ class SmartPOSApp:
         self.root.title("Smart POS System")
         self.current_user = None
         self.local_receiver_process = None
+        self.active_screen = None
+        self.products_listener = None
+        self.adjustments_listener = None
+        self.stock_worker = None
+        self._product_change_queue = queue.Queue()
         self._shutdown_started = False
         self.startup_issues = []
         
@@ -101,6 +110,7 @@ class SmartPOSApp:
         tk.Toplevel.__init__ = _tl_no_cursor
 
         self._initialize_runtime_components()
+        self.root.after(250, self._drain_product_change_queue)
 
         self.root.protocol("WM_DELETE_WINDOW", self.shutdown)
 
@@ -130,6 +140,27 @@ class SmartPOSApp:
             retry_jitter_seconds=getattr(config, "CLOUD_SYNC_RETRY_JITTER_SECONDS", 0.75),
         )
         self.root.cloud_sync = self.cloud_sync
+        self.products_listener = SupabaseProductsListener(
+            self.db,
+            os.getenv("SUPABASE_URL", ""),
+            os.getenv("SUPABASE_SERVICE_ROLE_KEY", ""),
+            on_change=self._on_product_change,
+        )
+        self.products_listener.start()
+        self.adjustments_listener = SupabaseAdjustmentsListener(
+            self.db,
+            os.getenv("SUPABASE_URL", ""),
+            os.getenv("SUPABASE_SERVICE_ROLE_KEY", ""),
+            on_change=self._on_product_change,
+        )
+        self.adjustments_listener.start()
+        self.stock_worker = SupabaseStockWorker(
+            self.db,
+            os.getenv("SUPABASE_URL", ""),
+            os.getenv("SUPABASE_SERVICE_ROLE_KEY", ""),
+            on_refresh=self._on_product_change,
+        )
+        self.stock_worker.start()
         self._maybe_start_local_cloud_receiver()
         self.cloud_sync.start()
 
@@ -274,7 +305,7 @@ class SmartPOSApp:
         role = self.current_user.get("role")
         if role == "Owner":
             self.customer_display.show_idle()
-            AdminDashboard(
+            self.active_screen = AdminDashboard(
                 self.root,
                 self.db,
                 self.camera,
@@ -284,7 +315,7 @@ class SmartPOSApp:
             )
         else:
             self.customer_display.show_selling()
-            SellerPOS(
+            self.active_screen = SellerPOS(
                 self.root,
                 self.db,
                 self.camera,
@@ -295,6 +326,36 @@ class SmartPOSApp:
                 ai_engine=self.ai_engine,
                 checkout_service=self.checkout_service,
             )
+
+    def _on_product_change(self, _record):
+        self._product_change_queue.put(True)
+
+    def _drain_product_change_queue(self):
+        if self._shutdown_started:
+            return
+
+        has_changes = False
+        try:
+            while True:
+                self._product_change_queue.get_nowait()
+                has_changes = True
+        except queue.Empty:
+            pass
+
+        if has_changes:
+            screen = self.active_screen
+            if screen is not None:
+                refresh_inventory = getattr(screen, "refresh_inventory", None)
+                refresh_products = getattr(screen, "refresh_products", None)
+                if callable(refresh_inventory):
+                    refresh_inventory()
+                elif callable(refresh_products):
+                    refresh_products()
+
+        try:
+            self.root.after(250, self._drain_product_change_queue)
+        except tk.TclError:
+            return
 
     def clear_frame(self):
         for widget in self.root.winfo_children():
@@ -311,6 +372,16 @@ class SmartPOSApp:
                 self.print_retry_worker.stop()
         except Exception as e:
             logger.warning("Print retry worker stop failed: %s", e)
+
+        try:
+            if hasattr(self, 'products_listener') and self.products_listener is not None:
+                self.products_listener.stop()
+            if hasattr(self, 'adjustments_listener') and self.adjustments_listener is not None:
+                self.adjustments_listener.stop()
+            if hasattr(self, 'stock_worker') and self.stock_worker is not None:
+                self.stock_worker.stop()
+        except Exception as e:
+            logger.warning("Supabase worker stop failed: %s", e)
 
         try:
             if hasattr(self, 'cloud_sync') and self.cloud_sync is not None:

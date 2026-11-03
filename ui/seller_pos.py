@@ -127,6 +127,8 @@ class SellerPOS:
         self._cart_undo_stack = deque(maxlen=20)
         self._recognition_busy = False
         self.recognition_progress = None
+        self._last_quick_select_signature = None
+        self._last_quick_select_check = 0.0
         
         # Reuse app-level AI engine to avoid repeated model loads.
         self.ai = ai_engine
@@ -136,6 +138,68 @@ class SellerPOS:
         self.setup_ui()
         self._initialize_ai_status()
         self.update_loop()
+
+    def refresh_products(self):
+        frame = getattr(self, "quick_select_frame", None)
+        if frame is None or not frame.winfo_exists():
+            return
+
+        products = self.db.get_all_products()
+        self._last_quick_select_signature = tuple(
+            (str(name), float(price), float(stock))
+            for name, price, stock in products
+        )
+        existing_buttons = getattr(self, "_quick_select_buttons", {})
+        product_names = [str(name) for name, _price, _stock in products]
+
+        for name in set(existing_buttons) - set(product_names):
+            existing_buttons[name].destroy()
+            del existing_buttons[name]
+
+        for index, (name, price, stock) in enumerate(products):
+            name = str(name)
+            available = float(stock) > 0
+            button_bg = "#ecf0f1" if available else "#d5dadd"
+            button_fg = "#2c3e50" if available else "#7f8c8d"
+            btn = existing_buttons.get(name)
+            if btn is None:
+                btn = tk.Button(
+                    frame,
+                    font=("Segoe UI", 11, "bold"),
+                    width=15,
+                    height=5,
+                    relief="flat",
+                    activebackground="#bdc3c7",
+                    command=lambda n=name: self.select_product(n),
+                )
+                existing_buttons[name] = btn
+
+            btn.configure(
+                text=f"{name}\n₱{float(price):.2f}/kg"
+                if available
+                else f"{name}\nOUT OF STOCK",
+                bg=button_bg,
+                fg=button_fg,
+                state=tk.NORMAL if available else tk.DISABLED,
+            )
+            row, column = divmod(index, 2)
+            btn.grid(row=row, column=column, padx=8, pady=8)
+
+        self._quick_select_buttons = existing_buttons
+
+    def _refresh_quick_select_if_changed(self):
+        now = time.monotonic()
+        if now - self._last_quick_select_check < 1.0:
+            return
+        self._last_quick_select_check = now
+
+        products = self.db.get_all_products()
+        signature = tuple(
+            (str(name), float(price), float(stock))
+            for name, price, stock in products
+        )
+        if signature != self._last_quick_select_signature:
+            self.refresh_products()
 
     def _get_ai_runtime_status(self):
         if hasattr(self.ai, "get_runtime_status") and callable(self.ai.get_runtime_status):
@@ -241,25 +305,24 @@ class SellerPOS:
         
         canvas = tk.Canvas(canvas_frame, bg="white", highlightthickness=0)
         scroll_frame = tk.Frame(canvas, bg="white")
+        scroll_frame.grid_columnconfigure(0, weight=1)
+        scroll_frame.grid_columnconfigure(1, weight=1)
         
         scroll_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=scroll_frame, anchor="nw")
+        quick_select_window = canvas.create_window(
+            (0, 0), window=scroll_frame, anchor="nw"
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda event: (
+                canvas.coords(quick_select_window, 0, 0),
+                canvas.itemconfigure(quick_select_window, width=event.width),
+            ),
+        )
         
         canvas.pack(fill="both", expand=True)
-        
-        products = self.db.get_all_products()
-        r, c = 0, 0
-        for prod in products:
-            name, price, stock = prod
-            btn = tk.Button(scroll_frame, text=f"{name}\n₱{price}/kg", font=("Segoe UI", 11, "bold"), 
-                            width=15, height=5, bg="#ecf0f1", fg="#2c3e50", relief="flat",
-                            activebackground="#bdc3c7",
-                            command=lambda n=name: self.select_product(n))
-            btn.grid(row=r, column=c, padx=8, pady=8)
-            c += 1
-            if c > 1: 
-                c = 0
-                r += 1
+        self.quick_select_frame = scroll_frame
+        self.refresh_products()
 
         # RIGHT: AI Feedback & Shopping Cart
         right_panel = ttk.Frame(content, style="Card.TFrame", padding=15, width=360)
@@ -302,10 +365,31 @@ class SellerPOS:
         btn_frame = tk.Frame(right_panel, bg="white")
         btn_frame.pack(side=tk.BOTTOM, fill=tk.X)
         
-        ttk.Button(btn_frame, text="VOID SELECTED", style="CheckoutDanger.TButton", command=self.void_item).pack(fill=tk.X, pady=5)
-        ttk.Button(btn_frame, text="UNDO LAST", style="CheckoutSecondary.TButton", command=self.undo_last_action).pack(fill=tk.X, pady=5)
-        ttk.Button(btn_frame, text="ADD TO CART", style="CheckoutPrimary.TButton", command=self.add_to_cart).pack(fill=tk.X, pady=5)
-        ttk.Button(btn_frame, text="CHECKOUT / PRINT", style="CheckoutPrimary.TButton", command=self.checkout).pack(fill=tk.X, pady=(15, 0))
+        button_spacing = 5
+        ttk.Button(
+            btn_frame,
+            text="VOID SELECTED",
+            style="CheckoutDanger.TButton",
+            command=self.void_item,
+        ).pack(fill=tk.X, pady=button_spacing)
+        ttk.Button(
+            btn_frame,
+            text="UNDO LAST",
+            style="CheckoutSecondary.TButton",
+            command=self.undo_last_action,
+        ).pack(fill=tk.X, pady=button_spacing)
+        ttk.Button(
+            btn_frame,
+            text="ADD TO CART",
+            style="CheckoutPrimary.TButton",
+            command=self.add_to_cart,
+        ).pack(fill=tk.X, pady=button_spacing)
+        ttk.Button(
+            btn_frame,
+            text="CHECKOUT / PRINT",
+            style="CheckoutPrimary.TButton",
+            command=self.checkout,
+        ).pack(fill=tk.X, pady=button_spacing)
 
         self.lbl_total = tk.Label(right_panel, text="Total: ₱ 0.00", font=("Segoe UI", 24, "bold"), fg=config.ACCENT_COLOR, bg="white")
         self.lbl_total.pack(side=tk.BOTTOM, pady=15)
@@ -856,6 +940,7 @@ class SellerPOS:
     def update_loop(self):
         if not self.running: return
         try:
+            self._refresh_quick_select_if_changed()
             try:
                 frame = self.camera.get_ui_frame(copy_frame=False)
             except TypeError:
@@ -1215,6 +1300,19 @@ class SellerPOS:
         }
 
     def select_product(self, name):
+        current_stock = next(
+            (float(product_stock) for product_name, _price, product_stock in self.db.get_all_products()
+             if str(product_name) == str(name)),
+            0.0,
+        )
+        if current_stock <= 0:
+            self._show_floating_alert(
+                "Out of Stock",
+                f"{name} is currently out of stock.",
+                level="warning",
+            )
+            return
+
         # Tapping Quick Select always locks into MANUAL mode
         if self._mode != "MANUAL":
             self._mode = "MANUAL"

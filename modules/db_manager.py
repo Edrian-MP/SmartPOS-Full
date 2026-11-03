@@ -4,7 +4,9 @@ import logging
 import os
 import sqlite3
 import uuid
+import urllib.error
 import urllib.request
+from urllib.parse import quote
 from contextlib import contextmanager
 
 from config import DB_PATH
@@ -148,7 +150,8 @@ class DatabaseManager:
                 quantity REAL NOT NULL,
                 adjustment_type TEXT NOT NULL,
                 notes TEXT,
-                timestamp TEXT NOT NULL
+                timestamp TEXT NOT NULL,
+                client_id TEXT
             )
             """
         )
@@ -194,6 +197,22 @@ class DatabaseManager:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 printed_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS applied_adjustments (
+                client_id TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
             )
             """
         )
@@ -248,12 +267,15 @@ class DatabaseManager:
 
     def check_schema_updates(self, conn):
         self._ensure_column(conn, "products", "deleted", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column(conn, "products", "cloud_stock", "REAL")
         self._ensure_column(conn, "sales", "payment_method", "TEXT NOT NULL DEFAULT 'Cash'")
         self._ensure_column(conn, "sales", "seller_pin", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column(conn, "sales", "seller_name", "TEXT NOT NULL DEFAULT 'Unknown'")
         self._ensure_column(conn, "sales", "seller_role", "TEXT NOT NULL DEFAULT 'Unknown'")
         self._ensure_column(conn, "sales", "sync_event_id", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column(conn, "inventory_adjustments", "notes", "TEXT")
+        self._ensure_column(conn, "inventory_adjustments", "client_id", "TEXT")
+        self._ensure_column(conn, "applied_adjustments", "applied_at", "TEXT")
 
         self._ensure_column(conn, "sync_queue", "sync_event_id", "TEXT")
         self._ensure_column(conn, "sync_queue", "transaction_id", "TEXT")
@@ -597,12 +619,271 @@ class DatabaseManager:
                 (normalized_price, normalized_stock, normalized_key),
             )
 
+    def update_product_price(self, name, price):
+        normalized_key = self._normalize_product_key(name)
+        normalized_price = self._safe_float(price, -1)
+        if normalized_price < 0:
+            raise ValueError("Price must be non-negative.")
+
+        with self._connection() as conn:
+            local_row = conn.execute(
+                "SELECT id FROM products WHERE LOWER(TRIM(name))=? AND deleted=0 LIMIT 1",
+                (normalized_key,),
+            ).fetchone()
+        if not local_row:
+            raise ValueError("Product not found.")
+
+        product_id = int(local_row[0])
+        cloud_ok, cloud_message = self._update_product_price_in_cloud(
+            product_id, normalized_price
+        )
+        if not cloud_ok:
+            raise RuntimeError(cloud_message)
+
+        with self._transaction() as conn:
+            result = conn.execute(
+                "UPDATE products SET price=? WHERE LOWER(TRIM(name))=? AND deleted=0",
+                (normalized_price, normalized_key),
+            )
+            if result.rowcount != 1:
+                raise ValueError("Product not found.")
+
+    def _update_product_price_in_cloud(self, product_id, price):
+        supabase_url = str(os.getenv("SUPABASE_URL", "")).strip().rstrip("/")
+        supabase_key = str(os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")).strip()
+        if not supabase_url or not supabase_key:
+            return False, "Missing Supabase configuration. Price was not saved."
+
+        endpoint = (
+            f"{supabase_url}/rest/v1/products"
+            f"?id=eq.{quote(str(product_id), safe='')}&deleted=eq.false"
+        )
+        headers = {
+            "apikey": supabase_key,
+            "Authorization": f"Bearer {supabase_key}",
+            "Content-Type": "application/json",
+            "Prefer": "return=representation",
+        }
+        payload = json.dumps({"price": price}).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=payload, headers=headers, method="PATCH")
+
+        try:
+            with urllib.request.urlopen(req, timeout=12) as response:
+                response_body = response.read().decode("utf-8", errors="replace")
+            updated_rows = json.loads(response_body or "[]")
+            if not isinstance(updated_rows, list) or not updated_rows:
+                return False, "Cloud product was not updated. Price was not saved."
+            return True, ""
+        except urllib.error.HTTPError as cloud_error:
+            details = cloud_error.read().decode("utf-8", errors="replace")
+            logger.error(
+                "Supabase product price update failed id=%s status=%s response=%s",
+                product_id,
+                cloud_error.code,
+                details[:500],
+            )
+            return False, f"Cloud price update failed (HTTP {cloud_error.code})."
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as cloud_error:
+            logger.error(
+                "Supabase product price update unavailable id=%s: %s",
+                product_id,
+                cloud_error,
+            )
+            return False, "Cloud price update unavailable. Price was not saved."
+
     def get_all_products(self):
         with self._connection() as conn:
             rows = conn.execute(
-                "SELECT name, price, stock FROM products WHERE deleted = 0 ORDER BY name COLLATE NOCASE ASC"
+                """
+                SELECT name, price, COALESCE(cloud_stock, stock)
+                FROM products
+                WHERE deleted = 0
+                ORDER BY name COLLATE NOCASE ASC
+                """
             ).fetchall()
             return rows
+
+    def get_product_names(self):
+        with self._connection() as conn:
+            return [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM products WHERE deleted=0 ORDER BY name COLLATE NOCASE ASC"
+                ).fetchall()
+            ]
+
+    def set_cloud_stock(self, product_name, stock):
+        normalized_name = self._normalize_product_name(product_name)
+        normalized_stock = self._safe_float(stock, -1)
+        if not normalized_name or normalized_stock < 0:
+            return False
+
+        with self._transaction() as conn:
+            result = conn.execute(
+                """
+                UPDATE products
+                SET cloud_stock=?
+                WHERE LOWER(TRIM(name))=LOWER(TRIM(?)) AND deleted=0
+                """,
+                (normalized_stock, normalized_name),
+            )
+        return result.rowcount == 1
+
+    def get_sync_state(self, key):
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT value FROM sync_state WHERE key=? LIMIT 1", (str(key),)
+            ).fetchone()
+            return str(row[0]) if row else ""
+
+    def apply_cloud_inventory_adjustment(self, record):
+        if not isinstance(record, dict):
+            return False
+
+        try:
+            adjustment_id = int(record["id"])
+            client_id = str(record["client_id"] or "").strip()
+            product_name = self._normalize_product_name(record["product_name"])
+            quantity = self._safe_float(record["quantity"], 0.0)
+            adjustment_type = str(record.get("adjustment_type") or "Adjustment").strip()
+            notes = str(record.get("notes") or "").strip()
+            timestamp = str(record.get("timestamp") or _utc_now_str()).strip()
+        except (KeyError, TypeError, ValueError):
+            logger.warning("Ignoring invalid cloud inventory adjustment: %s", record)
+            return False
+
+        if adjustment_id <= 0 or not client_id or not product_name or quantity == 0:
+            logger.warning("Ignoring incomplete cloud inventory adjustment: %s", record)
+            return False
+
+        with self._transaction() as conn:
+            seen = conn.execute(
+                "SELECT 1 FROM applied_adjustments WHERE client_id=? LIMIT 1",
+                (client_id,),
+            ).fetchone()
+            watermark_row = conn.execute(
+                "SELECT value FROM sync_state WHERE key='last_adj_id'"
+            ).fetchone()
+            watermark = int(watermark_row[0]) if watermark_row else 0
+
+            if seen:
+                conn.execute(
+                    """
+                    INSERT INTO sync_state (key, value) VALUES ('last_adj_id', ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                    """,
+                    (str(max(watermark, adjustment_id)),),
+                )
+                return False
+
+            result = conn.execute(
+                """
+                UPDATE products
+                SET stock=stock+?, cloud_stock=COALESCE(cloud_stock, stock)+?
+                WHERE LOWER(TRIM(name))=LOWER(TRIM(?))
+                  AND stock+? >= 0
+                """,
+                (quantity, quantity, product_name, quantity),
+            )
+            if result.rowcount != 1:
+                raise ValueError(
+                    f"Cannot apply adjustment for {product_name}: product missing or stock would be negative."
+                )
+
+            conn.execute(
+                """
+                INSERT INTO inventory_adjustments
+                    (product_name, quantity, adjustment_type, notes, timestamp)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (product_name, quantity, adjustment_type, notes, timestamp),
+            )
+            conn.execute(
+                "INSERT INTO applied_adjustments (client_id, applied_at) VALUES (?, ?)",
+                (client_id, _utc_now_str()),
+            )
+            conn.execute(
+                """
+                INSERT INTO sync_state (key, value) VALUES ('last_adj_id', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (str(max(watermark, adjustment_id)),),
+            )
+
+        logger.info(
+            "Applied Supabase inventory adjustment id=%s client_id=%s product=%s quantity=%s",
+            adjustment_id,
+            client_id,
+            product_name,
+            quantity,
+        )
+        return True
+
+    def apply_cloud_product_change(self, record, event_type="UPDATE", old_record=None):
+        if not isinstance(record, dict):
+            return False
+
+        try:
+            product_id = int(record["id"])
+            name = self._normalize_product_name(record.get("name"))
+            price = self._safe_float(record.get("price"), -1)
+            deleted = 1 if bool(record.get("deleted", False)) else 0
+        except (KeyError, TypeError, ValueError):
+            logger.warning("Ignoring invalid cloud product record: %s", record)
+            return False
+
+        if not name or price < 0:
+            logger.warning("Ignoring incomplete cloud product record: %s", record)
+            return False
+
+        old_name = self._normalize_product_name((old_record or {}).get("name"))
+        with self._transaction() as conn:
+            local_row = conn.execute(
+                "SELECT id FROM products WHERE id=? LIMIT 1", (product_id,)
+            ).fetchone()
+            if local_row:
+                conn.execute(
+                    "UPDATE products SET name=?, price=?, deleted=? WHERE id=?",
+                    (name, price, deleted, product_id),
+                )
+            elif old_name:
+                result = conn.execute(
+                    """
+                    UPDATE products
+                    SET name=?, price=?, deleted=?
+                    WHERE LOWER(TRIM(name))=LOWER(TRIM(?))
+                    """,
+                    (name, price, deleted, old_name),
+                )
+                if result.rowcount == 0:
+                    conn.execute(
+                        """
+                        INSERT INTO products (id, name, price, stock, deleted)
+                        VALUES (?, ?, ?, 0, ?)
+                        """,
+                        (product_id, name, price, deleted),
+                    )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO products (id, name, price, stock, deleted)
+                    VALUES (?, ?, ?, 0, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name=excluded.name,
+                        price=excluded.price,
+                        deleted=excluded.deleted
+                    """,
+                    (product_id, name, price, deleted),
+                )
+
+        logger.info(
+            "Applied Supabase product %s id=%s name=%s deleted=%s",
+            event_type,
+            product_id,
+            name,
+            deleted,
+        )
+        return True
 
     def get_product_price(self, name):
         normalized_key = self._normalize_product_key(name)
@@ -645,24 +926,38 @@ class DatabaseManager:
             return str(iso_string).replace("T", " ")[:19]
 
     def record_inventory_adjustment(self, product_name, quantity, adjustment_type, notes=""):
+        amount = abs(self._safe_float(quantity, 0.0))
+        if str(adjustment_type or "").strip().lower() == "restock":
+            amount = amount
+        else:
+            amount = -amount
+        return self.record_signed_inventory_adjustment(
+            product_name,
+            amount,
+            adjustment_type,
+            notes,
+        )
+
+    def record_signed_inventory_adjustment(self, product_name, quantity, adjustment_type, notes=""):
         normalized_key = self._normalize_product_key(product_name)
-        stock_weight = self._safe_float(quantity, -1)
-        if stock_weight <= 0:
+        signed_quantity = self._safe_float(quantity, 0.0)
+        if signed_quantity == 0:
             return False, "Weight must be greater than zero."
             
         timestamp = _utc_now_str()
+        client_id = str(uuid.uuid4())
         
         try:
             with self._transaction() as conn:
-                # 1. Decrease the inventory count atomically
+                # 1. Apply the signed adjustment atomically.
                 result = conn.execute(
                     """
                     UPDATE products
-                    SET stock = stock - ?
+                    SET stock = stock + ?
                     WHERE LOWER(TRIM(name))=?
-                      AND stock >= ?
+                      AND stock + ? >= 0
                     """,
-                    (stock_weight, normalized_key, stock_weight),
+                    (signed_quantity, normalized_key, signed_quantity),
                 )
                 if result.rowcount != 1:
                     raise ValueError("Insufficient stock or product not found.")
@@ -670,16 +965,37 @@ class DatabaseManager:
                 # 2. Insert the transaction details into the local table
                 conn.execute(
                     """
-                    INSERT INTO inventory_adjustments (product_name, quantity, adjustment_type, notes, timestamp)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO inventory_adjustments
+                        (product_name, quantity, adjustment_type, notes, timestamp, client_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (product_name, quantity, adjustment_type, notes, timestamp),
+                    (product_name, signed_quantity, adjustment_type, notes, timestamp, client_id),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO applied_adjustments (client_id, applied_at) VALUES (?, ?)",
+                    (client_id, _utc_now_str()),
                 )
         except Exception as e:
             logger.error(f"Failed to record local inventory adjustment: {e}")
             return False, str(e)
-            
-        return True, "Adjustment recorded locally. Awaiting manual bulk sync."
+
+        pushed, push_error = self._push_adjustment_to_cloud(
+            product_name,
+            signed_quantity,
+            adjustment_type,
+            notes,
+            timestamp,
+            client_id,
+        )
+        if not pushed:
+            logger.warning(
+                "Local inventory adjustment saved but cloud sync failed client_id=%s error=%s",
+                client_id,
+                push_error,
+            )
+            return True, "Adjustment recorded locally. Cloud sync pending."
+
+        return True, "Adjustment recorded and synced to Cloud."
 
     def get_all_inventory_adjustments(self):
         with self._connection() as conn:
@@ -2055,7 +2371,9 @@ class DatabaseManager:
             logger.error("push_inventory_to_supabase Exception: %s", str(e))
             return False, str(e)
 
-    def _push_adjustment_to_cloud(self, product_name, quantity, adjustment_type, notes, timestamp):
+    def _push_adjustment_to_cloud(
+        self, product_name, quantity, adjustment_type, notes, timestamp, client_id
+    ):
         try:
             supabase_url = str(os.getenv("SUPABASE_URL", "")).strip().rstrip("/")
             supabase_key = str(os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")).strip()
@@ -2076,7 +2394,8 @@ class DatabaseManager:
                 "quantity": quantity,
                 "adjustment_type": adjustment_type,
                 "notes": notes,
-                "timestamp": timestamp
+                "timestamp": timestamp,
+                "client_id": client_id,
             }
             payload_bytes = json.dumps(payload).encode('utf-8')
             

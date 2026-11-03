@@ -17,6 +17,19 @@ from ui.virtual_keyboard import VirtualKeyboard
 from tkcalendar import DateEntry
 from modules.pdf_report import generate_sales_history_pdf
 
+
+def _format_stock_input(value):
+    """Keep editable stock values readable and stable for touch input."""
+    try:
+        return f"{round(float(value), 3):.3f}"
+    except (TypeError, ValueError):
+        return "0.000"
+
+
+def _normalize_stock(value):
+    return round(float(value), 3)
+
+
 class TouchDateEntry(DateEntry):
     def __init__(self, master=None, **kw):
         if 'font' not in kw:
@@ -414,10 +427,8 @@ class AdminDashboard:
         action_bar.pack(fill=tk.X, pady=(0, 10))
         
         action_bar.columnconfigure(0, weight=1)
-        ttk.Button(action_bar, text="⬇️ PULL FROM CLOUD", command=self.on_sync_from_cloud, style="Primary.TButton", width=18).grid(row=0, column=1, padx=(5, 5))
-        ttk.Button(action_bar, text="⬆️ PUSH TO CLOUD", command=self.on_push_to_cloud, style="Primary.TButton", width=18).grid(row=0, column=2, padx=(5, 5))
-        ttk.Button(action_bar, text="ADJUST STOCK", command=self.on_adjust_stock, style="Primary.TButton", width=18).grid(row=0, column=3, padx=(5, 5))
-        ttk.Button(action_bar, text="+ ADD NEW PRODUCT", command=self.on_add_product, style="Primary.TButton", width=18).grid(row=0, column=4, padx=(5, 0))
+        ttk.Button(action_bar, text="ADJUST STOCK", command=self.on_adjust_stock, style="Primary.TButton", width=18).grid(row=0, column=1, padx=(5, 5))
+        ttk.Button(action_bar, text="+ ADD NEW PRODUCT", command=self.on_add_product, style="Primary.TButton", width=18).grid(row=0, column=2, padx=(5, 0))
         
         header_frame = tk.Frame(panel, bg="#f4f6f9")
         header_frame.pack(fill=tk.X, pady=(0, 10))
@@ -440,14 +451,6 @@ class AdminDashboard:
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         self.refresh_inventory()
-
-    def on_sync_from_cloud(self):
-        success, message = self.db.pull_all_products()
-        if success:
-            self.show_custom_info(self.root, "Pull Complete", message)
-            self.refresh_inventory()
-        else:
-            self.show_custom_error(self.root, "Pull Failed", message)
 
     def on_adjust_stock(self):
         dialog = PopupBase(self.root, title="Adjust Stock", width=400)
@@ -528,13 +531,6 @@ class AdminDashboard:
         dialog.center_and_show()
 
 
-    def on_push_to_cloud(self):
-        success, message = self.db.push_inventory_to_supabase()
-        if success:
-            self.show_custom_info(self.root, "Push Complete", message)
-        else:
-            self.show_custom_error(self.root, "Push Failed", message)
-
     def refresh_inventory(self):
         self.scroll_frame.columnconfigure((0, 1, 2), weight=1, uniform="prod_grid")
         products = self.db.get_all_products()
@@ -581,8 +577,22 @@ class AdminDashboard:
 
         ttk.Label(frame_inputs, text="Stock (kg):", background="white").grid(row=1, column=0, padx=5, pady=5, sticky="e")
         ent_stock = ttk.Entry(frame_inputs, font=("Segoe UI", 11))
-        ent_stock.insert(0, str(stock))
+        ent_stock.insert(0, _format_stock_input(stock))
         ent_stock.grid(row=1, column=1, padx=5, pady=5)
+
+        ttk.Label(frame_inputs, text="Adjustment Type:", background="white").grid(row=2, column=0, padx=5, pady=5, sticky="e")
+        adjustment_type = ttk.Combobox(
+            frame_inputs,
+            values=("Restock", "Spoilage", "Damage/Breakage", "Theft/Loss", "Correction", "Other"),
+            state="readonly",
+            font=("Segoe UI", 11),
+        )
+        adjustment_type.set("Restock")
+        adjustment_type.grid(row=2, column=1, padx=5, pady=5)
+
+        ttk.Label(frame_inputs, text="Reason:", background="white").grid(row=3, column=0, padx=5, pady=5, sticky="e")
+        ent_reason = ttk.Entry(frame_inputs, font=("Segoe UI", 11))
+        ent_reason.grid(row=3, column=1, padx=5, pady=5)
 
         def focus_price(e=None):
             vk.deiconify() 
@@ -594,7 +604,7 @@ class AdminDashboard:
             vk.set_target(ent_stock)
             ent_stock.focus_set()
 
-        keyboard_targets.extend([ent_price, ent_stock])
+        keyboard_targets.extend([ent_price, ent_stock, ent_reason])
         ent_price.bind("<Button-1>", focus_price)
         ent_stock.bind("<Button-1>", focus_stock)
         focus_price()
@@ -602,8 +612,28 @@ class AdminDashboard:
         def save_changes(open_next=False):
             try:
                 new_price = float(ent_price.get())
-                new_stock = float(ent_stock.get())
-                self.db.update_product(name, new_price, new_stock)
+                new_stock = _normalize_stock(ent_stock.get())
+                current_stock = _normalize_stock(stock)
+                if new_stock < 0:
+                    raise ValueError("Stock must be non-negative.")
+                reason = ent_reason.get().strip()
+                if new_stock != current_stock and not reason:
+                    raise ValueError("A reason is required for stock changes.")
+
+                if new_price != float(price):
+                    self.db.update_product_price(name, new_price)
+                delta = _normalize_stock(new_stock - current_stock)
+                if delta:
+                    if delta > 0 and adjustment_type.get() != "Restock":
+                        raise ValueError("Use Restock when increasing stock.")
+                    if delta < 0 and adjustment_type.get() == "Restock":
+                        raise ValueError("Choose a deduction type when decreasing stock.")
+                    signed_delta = delta
+                    ok, message = self.db.record_signed_inventory_adjustment(
+                        name, signed_delta, adjustment_type.get(), reason
+                    )
+                    if not ok:
+                        raise ValueError(message)
                 self._upsert_inventory_row(name, new_price, new_stock)
 
                 next_item = self._get_next_inventory_item(name) if open_next else None
@@ -617,6 +647,9 @@ class AdminDashboard:
                     )
             except ValueError:
                 self.show_custom_error(dialog, "Input Error", "Price and Stock must be valid numbers.")
+            except RuntimeError as save_error:
+                logger.warning("Cloud product update failed for %s: %s", name, save_error)
+                self.show_custom_error(dialog, "Cloud Save Error", str(save_error))
             except Exception as e:
                 logger.warning("Inventory update failed for %s: %s", name, e)
                 self.show_custom_error(
@@ -1313,8 +1346,7 @@ class AdminDashboard:
         sync_frame.columnconfigure(0, weight=1)
         self.adj_sync_status_lbl = ttk.Label(sync_frame, text="", style="Body.TLabel", background="#f4f6f9", foreground=config.THEME_COLOR)
         self.adj_sync_status_lbl.grid(row=0, column=0, padx=10, sticky="e")
-        ttk.Button(sync_frame, text="⬇️ PULL ADJUSTMENTS", command=self.on_pull_adjustments, style="Primary.TButton", width=22).grid(row=0, column=1, padx=(5, 5))
-        ttk.Button(sync_frame, text="⬆️ PUSH ADJUSTMENTS", command=self.on_push_adjustments, style="Primary.TButton", width=22).grid(row=0, column=2, padx=(5, 0))
+        ttk.Button(sync_frame, text="⬇️ PULL ADJUSTMENTS", command=self.on_pull_adjustments, style="Primary.TButton", width=22).grid(row=0, column=1, padx=(5, 0))
         
         cols = ("Time", "ID", "Items", "Total", "Seller", "Method")
         col_widths = {"Time": 160, "ID": 120, "Items": 60, "Total": 100, "Seller": 150, "Method": 100}
@@ -1329,7 +1361,8 @@ class AdminDashboard:
                                      font=("Segoe UI", 10, "bold"))
         self.hist_tree.tag_configure("row_even", background="#f8f9fa")
         self.hist_tree.tag_configure("row_odd",  background="white")
-        self.hist_tree.tag_configure("row_adjustment", foreground="red")
+        self.hist_tree.tag_configure("row_adjustment_positive", foreground=config.SUCCESS_COLOR)
+        self.hist_tree.tag_configure("row_adjustment_negative", foreground=config.DANGER_COLOR)
         
         sb = ttk.Scrollbar(panel, orient="vertical", command=self.hist_tree.yview)
         self.hist_tree.configure(yscrollcommand=sb.set)
@@ -1339,15 +1372,6 @@ class AdminDashboard:
         
         self.hist_tree.bind("<Double-1>", self.view_selected_receipt)
         self.refresh_history()
-
-    def on_push_adjustments(self):
-        self.adj_sync_status_lbl.config(text="Pushing...", foreground="black")
-        self.root.update_idletasks()
-        success, msg = self.db.push_all_adjustments()
-        if success:
-            self.adj_sync_status_lbl.config(text="Push Complete", foreground=config.SUCCESS_COLOR)
-        else:
-            self.adj_sync_status_lbl.config(text=f"Push Failed: {msg}", foreground=config.DANGER_COLOR)
 
     def on_pull_adjustments(self):
         self.adj_sync_status_lbl.config(text="Pulling...", foreground="black")
@@ -1384,7 +1408,7 @@ class AdminDashboard:
                 tstamp, 
                 f"ADJ-{adj[2]}", 
                 adj[0], 
-                f"-{adj[1]:.2f}", 
+                f"{float(adj[1]):+.2f}", 
                 adj[3] or "", 
                 "Adjustment"
             )
@@ -1436,7 +1460,15 @@ class AdminDashboard:
                 row_index = 0
 
             if is_adj:
-                tag = "row_adjustment"
+                try:
+                    adjustment_quantity = float(display_row[3])
+                except (TypeError, ValueError):
+                    adjustment_quantity = 0.0
+                tag = (
+                    "row_adjustment_positive"
+                    if adjustment_quantity > 0
+                    else "row_adjustment_negative"
+                )
             else:
                 tag = "row_even" if row_index % 2 == 0 else "row_odd"
                 
@@ -1449,7 +1481,9 @@ class AdminDashboard:
             if not item_id: return
             # Skip day-header separator rows and adjustment rows
             tags = self.hist_tree.item(item_id, "tags")
-            if "day_header" in tags or "row_adjustment" in tags:
+            if "day_header" in tags or any(
+                tag.startswith("row_adjustment_") for tag in tags
+            ):
                 return
             self.hist_tree.selection_set(item_id)
             
@@ -1551,74 +1585,6 @@ class AdminDashboard:
             "ReportsSecondary.TButton",
             background=[("active", "#ecf0f1"), ("pressed", "#dfe6e9")]
         )
-
-        status_card = tk.Frame(panel, bg="#f8f9fa", highlightbackground="#dcdde1", highlightthickness=1)
-        status_card.pack(fill=tk.X, padx=0, pady=(0, 10))
-
-        status_header = tk.Frame(status_card, bg="#f8f9fa")
-        status_header.pack(fill=tk.X, padx=12, pady=(10, 6))
-        tk.Label(
-            status_header,
-            text="Cloud Sync Status",
-            font=("Segoe UI", 11, "bold"),
-            bg="#f8f9fa",
-            fg="#2c3e50"
-        ).pack(side=tk.LEFT)
-
-        action_buttons = tk.Frame(status_header, bg="#f8f9fa")
-        action_buttons.pack(side=tk.RIGHT)
-        action_buttons.grid_columnconfigure((0, 1, 2, 3, 4, 5), weight=1, uniform="btn_group")
-
-        ttk.Button(
-            action_buttons,
-            text="Refresh",
-            style="ReportsSecondary.TButton",
-            command=self.refresh_cloud_sync_status
-        ).grid(row=0, column=0, padx=4, sticky="ew")
-        ttk.Button(
-            action_buttons,
-            text="Sync Now",
-            style="ReportsPrimary.TButton",
-            command=self.sync_cloud_now
-        ).grid(row=0, column=1, padx=4, sticky="ew")
-        ttk.Button(
-            action_buttons,
-            text="Retry Failed",
-            style="ReportsSecondary.TButton",
-            command=self.retry_failed_sync_now
-        ).grid(row=0, column=2, padx=4, sticky="ew")
-        ttk.Button(
-            action_buttons,
-            text="View Failed",
-            style="ReportsSecondary.TButton",
-            command=self.open_failed_sync_items_popup
-        ).grid(row=0, column=3, padx=4, sticky="ew")
-        ttk.Button(
-            action_buttons,
-            text="Cloud Reports",
-            style="ReportsPrimary.TButton",
-            command=self.open_cloud_reports_popup
-        ).grid(row=0, column=4, padx=4, sticky="ew")
-        ttk.Button(
-            action_buttons,
-            text="Advanced",
-            style="ReportsSecondary.TButton",
-            command=self.open_sync_advanced_actions_popup
-        ).grid(row=0, column=5, padx=4, sticky="ew")
-
-        self.lbl_sync_status = tk.Label(
-            status_card,
-            text="Sync status loading...",
-            font=("Segoe UI", 10),
-            bg="#f8f9fa",
-            fg="#7f8c8d",
-            anchor="w",
-            justify="left"
-        )
-        self.lbl_sync_status.pack(fill=tk.X, padx=12, pady=(0, 10))
-
-        self.refresh_cloud_sync_status()
-        self._schedule_sync_status_refresh()
 
         data = self.db.get_fastest_moving_items()
 

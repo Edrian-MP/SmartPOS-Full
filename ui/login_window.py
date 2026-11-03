@@ -113,6 +113,17 @@ class LoginWindow:
                 c = 0
                 r += 1
 
+        footer = tk.Frame(content, bg="white")
+        footer.pack(fill=tk.X, pady=(18, 0))
+        tk.Frame(footer, bg=config.ACCENT_COLOR, height=1, width=56).pack()
+        tk.Label(
+            footer,
+            text="© 2026 SmartPOS by Monforge",
+            font=("Segoe UI", 9),
+            bg="white",
+            fg="#7f8c8d",
+        ).pack(pady=(8, 0))
+
     def press(self, key):
         if len(self.pin_var.get()) < 4:
             self.entry.insert(tk.END, key)
